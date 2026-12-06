@@ -1,0 +1,9 @@
+{
+  "name": "Remix Remix 0.2 -\u003eAbyssal_Motion",
+  "description": "USER CONTROLS\u003d Instrumental only, no vocals. A deeply calming, slow acoustic composition at 56 BPM designed for equine wellness and barn relaxation. Warm, gentle nylon-string acoustic harp arpeggios layered over soft, sustained low cello and viola harmonies with subtle felt-piano chords in C major pentatonic. Smooth, predictable phrasing with completely even, gentle dynamics and natural warm room resonance. Strictly no percussion, no drums, no cymbals, no sudden volume swells, no sharp high-frequency transients, and no heavy sub-bass rumble—creating a serene, unhurried, grounding atmosphere that encourages slow breathing and calm parasympathetic rest.",
+  "requestFramePermissions": [],
+  "prompt": "",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

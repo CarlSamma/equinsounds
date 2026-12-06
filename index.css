@@ -1,0 +1,70 @@
+:root {
+  --color-bg: #111210;
+  --color-surface: #181916;
+  --color-surface-elevated: #1f211c;
+  --color-border: rgba(237, 231, 220, 0.1);
+  --color-primary: #d4a359;
+  --color-secondary: #7fa68a;
+  --color-tertiary: #9e8c76;
+  --color-accent-dark: #4f422b;
+  --color-accent-sage: #2e4033;
+  --color-text: #ede7dc;
+  --color-text-muted: #a69e90;
+  --font-display: 'Fraunces', Georgia, serif;
+  --font-ui: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+}
+
+html,
+body {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+  overflow: hidden;
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  touch-action: manipulation;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+::-webkit-scrollbar {
+  width: 4px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(212, 163, 89, 0.22);
+  border-radius: 10px;
+}
+
+body.dragging {
+  cursor: ns-resize;
+}
+
+button,
+select,
+input {
+  font-family: inherit;
+  outline: none;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
