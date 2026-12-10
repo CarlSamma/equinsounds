@@ -1,5 +1,7 @@
 # 🚀 Latent Loop: Senior Engineer's Setup Guide
 
+> **Historical.** Predecessor “Latent Loop” guide: microphone/camera/visual features described here no longer exist, and its client-side API-key instructions must not be followed (current design keeps `GEMINI_API_KEY` server-side in `server.ts`). See `README.md`.
+
 This guide details how to take this project from code snippets to a fully functional, real-time generative music station on your local machine.
 
 ## 🛠 Prerequisites

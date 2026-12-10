@@ -6,6 +6,18 @@ import type { PlaybackState, Prompt, LatentSeed, LyriaConfigState, LyriaGenerati
 import { decode, decodeAudioData } from './audio';
 import { throttle } from './throttle';
 import { logService } from './LogService';
+import {
+  AUDIO_PARAMS,
+  compressorParams as safetyCompressorParams,
+  eqGainDb as safetyEqGainDb,
+  eqHighLpfHz as safetyEqHighLpfHz,
+  apiBpm as safetyApiBpm,
+  applyLookaheadLimiter,
+  applyEdgeFades,
+  clampNum,
+  roomGainsSetter as roomGains,
+} from './Safety';
+import type { LimiterState } from './Safety';
 
 interface AudioChunk {
   data?: string;
@@ -74,7 +86,7 @@ export class LiveMusicHelper extends EventTarget {
   private outputNode: GainNode;
   private postEqSum: GainNode;
 
-  // Equine-Safe Acoustic Conditioning Chain
+  // Acoustic Conditioning Chain (intentions, not a safety guarantee; no SPL ceiling yet — see modification plan Tier 1)
   private subRumbleFilter: BiquadFilterNode;
   private eqLow: BiquadFilterNode;
   private eqMid: BiquadFilterNode;
@@ -91,33 +103,45 @@ export class LiveMusicHelper extends EventTarget {
 
   private prompts: Map<string, Prompt> = new Map();
 
-  // Equine Wellness Acoustic Defaults (56 BPM, C Major Pentatonic)
-  private bpm = 56;
-  private guidance = 5.2;
-  private density = 0.36;
-  private brightness = 0.34;
-  private temperature = 0.35;
+  // Acoustic Defaults (56 BPM setpoint — API receives >=60, see buildMusicGenerationConfigPayload; pentatonic-prompted)
+  // Values from AUDIO_PARAMS (utils/Safety.ts) — the single source of truth.
+  private bpm = AUDIO_PARAMS.bpm.defaultValue;
+  private guidance = AUDIO_PARAMS.guidance.defaultValue;
+  private density = AUDIO_PARAMS.density.defaultValue;
+  private brightness = AUDIO_PARAMS.brightness.defaultValue;
+  private temperature = AUDIO_PARAMS.temperature.defaultValue;
   private musicGenerationMode: LyriaGenerationMode = 'QUALITY';
   private muteBass = false;
   private muteDrums = true;
   private negativeFilterEnabled = true;
 
-  private currentGenre = 'Equine Wellness Acoustic';
+  private currentGenre = 'Abyssal Acoustic';
   private currentMood = 'Serene & Grounding';
   private currentScale = 'Major';
   private currentKey = 'C';
   private scaleEnumOverride: string | null = 'C_MAJOR_A_MINOR';
 
-  private activeProtocol: string | null = 'Stall Settling';
+  private activeProtocol: string | null = 'Sparse Strings';
   private velvetValue = 0.35;
   private keyScaleActive = true;
   private harmonicVibe = 0.45;
   private pentatonicFocus = 'C Major Pentatonic (C-D-E-G-A)';
 
-  private subRumbleCutHz = 70;
-  private transientSoftenerHz = 5000;
-  private dynamicEvenness = 0.85;
-  private roomResonance = 0.45;
+  private subRumbleCutHz = AUDIO_PARAMS.subRumbleCutHz.defaultValue;
+  private transientSoftenerHz = AUDIO_PARAMS.transientSoftenerHz.defaultValue;
+  private dynamicEvenness = AUDIO_PARAMS.dynamicEvenness.defaultValue;
+  private roomResonance = AUDIO_PARAMS.roomResonance.defaultValue;
+
+  // Tier-1 safety chain state: master gain (post-compressor), post-DSP analyser tap,
+  // per-chunk lookahead limiter, scheduled-source tracking for clean stop/pause.
+  private masterGain: GainNode;
+  readonly postDspAnalyser: AnalyserNode;
+  private limiterState: LimiterState = { prevGain: 1 };
+  private scheduledSources = new Set<AudioBufferSourceNode>();
+  private stopFadeTimer: ReturnType<typeof setTimeout> | null = null;
+  private pauseCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+  private safetyStats = { chunksProcessed: 0, underrunResumptions: 0, lastPeakInDbFs: -Infinity, lastPeakOutDbFs: -Infinity, lastMaxGainReductionDb: 0 };
+  private masterVolume = 1;
 
   private structuralResetTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -183,17 +207,29 @@ export class LiveMusicHelper extends EventTarget {
     this.reverbToneFilter.Q.value = 0.5;
 
     this.dryGain = this.audioContext.createGain();
-    this.dryGain.gain.value = 0.85;
-
     this.wetGain = this.audioContext.createGain();
-    this.wetGain.gain.value = this.roomResonance * 0.45;
+    // Tier-1 boot fix: initial gains use the SAME law as setRoomResonance (was dry .85/wet .2025 at init vs .86/.2475 on first setter call).
+    const roomInit = roomGains(this.roomResonance);
+    this.dryGain.gain.value = roomInit.dry;
+    this.wetGain.gain.value = roomInit.wet;
 
-    // 5. Even-Dynamics Soft Limiter (prevents sudden volume swells)
+    // 5. Even-Dynamics Compressor (NOT a true limiter: no ceiling/lookahead in Web Audio).
+    // A true digital ceiling is applied per-chunk in processAudioChunks (Safety.applyLookaheadLimiter).
     this.masterCompressor = this.audioContext.createDynamicsCompressor();
     this.applyDynamicEvenness(this.dynamicEvenness);
 
+    // 6. Tier-1 master gain + post-DSP analyser tap (metering sees what is actually heard).
+    // Master gain = 1.0 by default until the operator calibrates (see setMasterVolume /
+    // calibration flow in index.tsx). This bounds digital level only, NOT SPL at any ear.
+    this.masterGain = this.audioContext.createGain();
+    this.masterGain.gain.value = 1;
+    this.postDspAnalyser = this.audioContext.createAnalyser();
+    this.postDspAnalyser.fftSize = 256;
+    this.postDspAnalyser.smoothingTimeConstant = 0.8;
+
     // Signal Graph:
-    // outputNode -> subRumbleFilter -> eqLow -> eqMid -> masterLowPass -> (dry + barnConvolver) -> postEqSum -> masterCompressor -> destination
+    // outputNode -> subRumbleFilter -> eqLow -> eqMid -> masterLowPass -> (dry + convolver) -> postEqSum
+    //   -> masterCompressor -> masterGain -> postDspAnalyser -> destination
     this.outputNode.connect(this.subRumbleFilter);
     this.subRumbleFilter.connect(this.eqLow);
     this.eqLow.connect(this.eqMid);
@@ -208,7 +244,9 @@ export class LiveMusicHelper extends EventTarget {
     this.wetGain.connect(this.postEqSum);
 
     this.postEqSum.connect(this.masterCompressor);
-    this.masterCompressor.connect(this.audioContext.destination);
+    this.masterCompressor.connect(this.masterGain);
+    this.masterGain.connect(this.postDspAnalyser);
+    this.postDspAnalyser.connect(this.audioContext.destination);
   }
 
   private buildWarmBarnImpulse(durationSec: number, decayRate: number): AudioBuffer {
@@ -233,59 +271,146 @@ export class LiveMusicHelper extends EventTarget {
   }
 
   private applyDynamicEvenness(amount: number) {
-    const clamped = Math.max(0, Math.min(1, amount));
+    const clamped = clampNum(amount, AUDIO_PARAMS.dynamicEvenness.helperMin, AUDIO_PARAMS.dynamicEvenness.helperMax);
     this.dynamicEvenness = clamped;
-    // Higher evenness -> lower threshold (-32 dB), gentle ratio (5:1), slow transparent attack
-    this.masterCompressor.threshold.setTargetAtTime(-14 - clamped * 18, this.audioContext.currentTime, 0.1);
-    this.masterCompressor.knee.setTargetAtTime(24 + clamped * 16, this.audioContext.currentTime, 0.1);
-    this.masterCompressor.ratio.setTargetAtTime(2 + clamped * 4, this.audioContext.currentTime, 0.1);
-    this.masterCompressor.attack.setTargetAtTime(0.015 + (1 - clamped) * 0.03, this.audioContext.currentTime, 0.1);
-    this.masterCompressor.release.setTargetAtTime(0.28 + clamped * 0.25, this.audioContext.currentTime, 0.1);
+    // Laws in Safety.compressorParams (rig-verified). At amount 1: thr -32 dB, ratio 6:1.
+    const p = safetyCompressorParams(clamped);
+    this.masterCompressor.threshold.setTargetAtTime(p.thresholdDb, this.audioContext.currentTime, 0.1);
+    this.masterCompressor.knee.setTargetAtTime(p.kneeDb, this.audioContext.currentTime, 0.1);
+    this.masterCompressor.ratio.setTargetAtTime(p.ratio, this.audioContext.currentTime, 0.1);
+    this.masterCompressor.attack.setTargetAtTime(p.attackSec, this.audioContext.currentTime, 0.1);
+    this.masterCompressor.release.setTargetAtTime(p.releaseSec, this.audioContext.currentTime, 0.1);
   }
 
   public setSubRumbleCut(hz: number) {
-    const clamped = Math.max(35, Math.min(160, hz));
+    const clamped = clampNum(hz, AUDIO_PARAMS.subRumbleCutHz.helperMin, AUDIO_PARAMS.subRumbleCutHz.helperMax);
     this.subRumbleCutHz = clamped;
     this.subRumbleFilter.frequency.setTargetAtTime(clamped, this.audioContext.currentTime, 0.08);
   }
 
   public setTransientSoftener(hz: number) {
-    const clamped = Math.max(1800, Math.min(12000, hz));
+    const clamped = clampNum(hz, AUDIO_PARAMS.transientSoftenerHz.helperMin, AUDIO_PARAMS.transientSoftenerHz.helperMax);
     this.transientSoftenerHz = clamped;
     this.masterLowPass.frequency.setTargetAtTime(clamped, this.audioContext.currentTime, 0.08);
   }
+
+  /** Tier-1 master volume (0..1, post-compressor). Digital gain only — not an SPL calibration. */
+  public setMasterVolume(v: number) {
+    this.masterVolume = clampNum(v, 0, 1);
+    this.masterGain.gain.setTargetAtTime(this.masterVolume, this.audioContext.currentTime, 0.05);
+  }
+
+  public getMasterVolume(): number { return this.masterVolume; }
+
+  /** Post-DSP levels from the tap after master gain (what is actually heard, digitally). */
+  public getPostDspLevels(): { peakDbFs: number; rmsDbFs: number; compressorReductionDb: number } {
+    const buf = new Float32Array(this.postDspAnalyser.fftSize);
+    this.postDspAnalyser.getFloatTimeDomainData(buf);
+    let peak = 0; let sum = 0;
+    for (let i = 0; i < buf.length; i++) { const a = Math.abs(buf[i]); if (a > peak) peak = a; sum += buf[i] * buf[i]; }
+    const rms = buf.length ? Math.sqrt(sum / buf.length) : 0;
+    const toDb = (x: number) => (x > 0 ? +(20 * Math.log10(x)).toFixed(2) : -Infinity);
+    return { peakDbFs: toDb(peak), rmsDbFs: toDb(rms), compressorReductionDb: this.masterCompressor.reduction };
+  }
+
+  public getSafetyStats() { return { ...this.safetyStats, masterVolume: this.masterVolume }; }
+
+  // ---- Tier-2 frozen capture / locked playback ---------------------------------
+  private frozenSources = new Set<AudioBufferSourceNode>();
+
+  /**
+   * Capture the POST-DSP output (post compressor/limiter/master gain — master volume
+   * is therefore baked in; record it in the manifest) for a fixed duration.
+   * Returns decoded channel data ready for utils/Frozen.encodeWavPcm16.
+   */
+  public async captureFrozen(durationSec: number): Promise<{ channels: Float32Array[]; sampleRate: number }> {
+    const streamDest = this.audioContext.createMediaStreamDestination();
+    this.postDspAnalyser.connect(streamDest);
+    try {
+      const recorder = new MediaRecorder(streamDest.stream);
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+      const stopped = new Promise<void>((resolve) => { recorder.onstop = () => resolve(); });
+      recorder.start();
+      await new Promise((r) => setTimeout(r, Math.round(durationSec * 1000)));
+      recorder.stop();
+      await stopped;
+      const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+      const bytes = await blob.arrayBuffer();
+      const decoded = await this.audioContext.decodeAudioData(bytes.slice(0));
+      const channels: Float32Array[] = [];
+      for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(new Float32Array(decoded.getChannelData(c)));
+      return { channels, sampleRate: decoded.sampleRate };
+    } finally {
+      try { this.postDspAnalyser.disconnect(streamDest); } catch { /* noop */ }
+    }
+  }
+
+  /** Decode a frozen WAV file for locked playback. */
+  public async decodeFrozen(bytes: ArrayBuffer): Promise<AudioBuffer> {
+    return this.audioContext.decodeAudioData(bytes.slice(0));
+  }
+
+  /**
+   * Locked frozen playback: applies the same lookahead limiter + edge fades as live
+   * chunks, then plays through the normal DSP/master chain. Only one frozen source
+   * at a time; MIDI/curation are not involved in this path (wiring in index.tsx).
+   */
+  public playFrozen(buffer: AudioBuffer): { peakInDbFs: number; peakOutDbFs: number } {
+    this.stopFrozen();
+    const channels: Float32Array[] = [];
+    for (let c = 0; c < buffer.numberOfChannels; c++) channels.push(new Float32Array(buffer.getChannelData(c)));
+    const stats = applyLookaheadLimiter(channels, { sampleRate: buffer.sampleRate, ceilingDbFs: -1, lookaheadMs: 10, releaseMs: 120 }, this.limiterState);
+    applyEdgeFades(channels, Math.round(buffer.sampleRate * 0.01), true, true);
+    const processed = this.audioContext.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+    for (let c = 0; c < buffer.numberOfChannels; c++) processed.copyToChannel(channels[c], c);
+    void this.audioContext.resume();
+    const src = this.audioContext.createBufferSource();
+    src.buffer = processed;
+    src.connect(this.outputNode);
+    this.frozenSources.add(src);
+    src.onended = () => this.frozenSources.delete(src);
+    src.start();
+    return { peakInDbFs: stats.peakInDbFs, peakOutDbFs: stats.peakOutDbFs };
+  }
+
+  public stopFrozen() {
+    for (const s of this.frozenSources) {
+      try { s.stop(); } catch { /* ended */ }
+      try { s.disconnect(); } catch { /* noop */ }
+    }
+    this.frozenSources.clear();
+  }
+
+  public get frozenPlaying(): boolean { return this.frozenSources.size > 0; }
 
   public setDynamicEvenness(amount: number) {
     this.applyDynamicEvenness(amount);
   }
 
   public setRoomResonance(wet: number) {
-    const clamped = Math.max(0, Math.min(1, wet));
+    const clamped = clampNum(wet, AUDIO_PARAMS.roomResonance.helperMin, AUDIO_PARAMS.roomResonance.helperMax);
     this.roomResonance = clamped;
-    this.wetGain.gain.setTargetAtTime(clamped * 0.55, this.audioContext.currentTime, 0.1);
-    this.dryGain.gain.setTargetAtTime(0.95 - clamped * 0.2, this.audioContext.currentTime, 0.1);
+    const g = roomGains(clamped);
+    this.wetGain.gain.setTargetAtTime(g.wet, this.audioContext.currentTime, 0.1);
+    this.dryGain.gain.setTargetAtTime(g.dry, this.audioContext.currentTime, 0.1);
   }
 
   public setEqLow(normalizedValue: number) {
-    const gain = normalizedValue * 24 - 16;
-    this.eqLow.gain.setTargetAtTime(gain, this.audioContext.currentTime, 0.1);
+    this.eqLow.gain.setTargetAtTime(safetyEqGainDb(normalizedValue), this.audioContext.currentTime, 0.1);
   }
 
   public setEqMid(normalizedValue: number) {
-    const gain = normalizedValue * 24 - 16;
-    this.eqMid.gain.setTargetAtTime(gain, this.audioContext.currentTime, 0.1);
+    this.eqMid.gain.setTargetAtTime(safetyEqGainDb(normalizedValue), this.audioContext.currentTime, 0.1);
   }
 
   public setFilterCutoff(normalizedValue: number) {
-    const minFreq = 1800;
-    const maxFreq = 9000;
-    const freq = minFreq + (maxFreq - minFreq) * (normalizedValue * normalizedValue);
-    this.setTransientSoftener(freq);
+    this.setTransientSoftener(safetyEqHighLpfHz(normalizedValue));
   }
 
   /**
-   * Triggers a gentle, transient-free nylon harp or felt-piano note directly
-   * through the Barn Room Reverb chain so users can audition C Major Pentatonic voicings.
+   * Triggers a gentle nylon harp or felt-piano note directly
+   * through the room reverb chain so users can audition C Major Pentatonic voicings.
    */
   public triggerPentatonicNote(freq: number, timbre: 'harp' | 'felt' = 'harp') {
     if (this.audioContext.state === 'suspended') {
@@ -334,7 +459,7 @@ export class LiveMusicHelper extends EventTarget {
     subMix.connect(noteFilter);
     noteFilter.connect(env);
     env.connect(this.outputNode);
-    if (this.extraDestination) env.connect(this.extraDestination);
+    // (Metering is post-DSP via postDspAnalyser; no pre-DSP tap on audition notes.)
 
     osc1.start(now);
     osc2.start(now);
@@ -383,7 +508,7 @@ export class LiveMusicHelper extends EventTarget {
   }
 
   public setBpm(b: number) {
-    const clamped = Math.max(40, Math.min(120, Math.round(b)));
+    const clamped = clampNum(Math.round(b), AUDIO_PARAMS.bpm.helperMin, AUDIO_PARAMS.bpm.helperMax);
     if (this.bpm === clamped) return;
     this.bpm = clamped;
     this.scheduleStructuralConfigReset();
@@ -402,22 +527,22 @@ export class LiveMusicHelper extends EventTarget {
   }
 
   public setDensity(v: number) {
-    this.density = Math.max(0, Math.min(1, v));
+    this.density = clampNum(v, AUDIO_PARAMS.density.helperMin, AUDIO_PARAMS.density.helperMax);
     this.updateLiveConfig();
   }
 
   public setBrightness(v: number) {
-    this.brightness = Math.max(0, Math.min(1, v));
+    this.brightness = clampNum(v, AUDIO_PARAMS.brightness.helperMin, AUDIO_PARAMS.brightness.helperMax);
     this.updateLiveConfig();
   }
 
   public setGuidance(v: number) {
-    this.guidance = Math.max(0, Math.min(6, v));
+    this.guidance = clampNum(v, AUDIO_PARAMS.guidance.helperMin, AUDIO_PARAMS.guidance.helperMax);
     this.updateLiveConfig();
   }
 
   public setTemperature(v: number) {
-    this.temperature = Math.max(0, Math.min(3, v));
+    this.temperature = clampNum(v, AUDIO_PARAMS.temperature.helperMin, AUDIO_PARAMS.temperature.helperMax);
     this.updateLiveConfig();
   }
 
@@ -478,8 +603,8 @@ export class LiveMusicHelper extends EventTarget {
   }
 
   private buildMusicGenerationConfigPayload(): Record<string, unknown> {
-    // Lyria API enforces [60, 200] on the numeric config field; for 40..59 BPM we send 60 and enforce 56 BPM half-time pulse in the weighted style guide.
-    const apiBpm = Math.max(60, Math.min(200, Math.round(this.bpm)));
+    // Lyria API enforces [60, 200] on the numeric config field; for setpoints 40..59 we send 60 and request a half-time pulse in prompt text. Delivered tempo is unmeasured — do not label this an equine dose.
+    const apiBpm = safetyApiBpm(this.bpm);
     return {
       bpm: apiBpm,
       guidance: Number(this.guidance.toFixed(2)),
@@ -536,7 +661,11 @@ export class LiveMusicHelper extends EventTarget {
     this.isSessionSetupLogged = false;
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/live-music`;
+    // Tier-4: optional STUDY_TOKEN (localStorage 'abyssal_study_token_v1') gates the WS
+    // upgrade server-side when set. Absent token = unauthenticated local dev (server warns).
+    let tokenSuffix = '';
+    try { const t = localStorage.getItem('abyssal_study_token_v1'); if (t) tokenSuffix = `?token=${encodeURIComponent(t)}`; } catch { /* ignore */ }
+    const wsUrl = `${protocol}//${window.location.host}/ws/live-music${tokenSuffix}`;
 
     this.sessionPromise = new Promise<LiveMusicProxySession>((resolve, reject) => {
       const ws = new WebSocket(wsUrl);
@@ -595,7 +724,7 @@ export class LiveMusicHelper extends EventTarget {
             this.connectionError = false;
             this.isRestarting = false;
             this.isSessionSetupLogged = true;
-            logService.addLog(this.model, 'GENERATIVE', 'Session Active', 'Equine Wellness Acoustic 48kHz Session Online.');
+            logService.addLog(this.model, 'GENERATIVE', 'Session Active', 'Abyssal Acoustic 48kHz Session Online.');
 
             if (this.activeSeeds.length > 0) {
               this.syncActiveSeeds(this.activeSeeds);
@@ -673,36 +802,80 @@ export class LiveMusicHelper extends EventTarget {
     this.dispatchEvent(new CustomEvent('playback-state-changed', { detail: state }));
   }
 
+  // Tier-4: ordered chunk queue — ALL chunks in a message are processed (previously
+  // only audioChunks[0] was played and the rest silently dropped), strictly in order.
+  private chunkQueue: Promise<void> = Promise.resolve();
+
   private async processAudioChunks(audioChunks: AudioChunk[]) {
+    for (const chunk of audioChunks) {
+      if (!chunk?.data) continue;
+      this.chunkQueue = this.chunkQueue.then(() => this.processOneChunk(chunk)).catch(() => undefined);
+    }
+    await this.chunkQueue;
+  }
+
+  private async processOneChunk(chunk: AudioChunk) {
     if (this.playbackState === 'paused' || this.playbackState === 'stopped') return;
-    const chunk = audioChunks[0];
     if (!chunk?.data) return;
 
     this.emitSeed(chunk.data);
 
     try {
-      const audioBuffer = await decodeAudioData(decode(chunk.data), this.audioContext, 48000, 2);
-      const source = this.audioContext.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(this.outputNode);
-      if (this.extraDestination) source.connect(this.extraDestination);
+      const decoded = await decodeAudioData(decode(chunk.data), this.audioContext, 48000, 2);
+      // Tier-1: copy channels, apply lookahead digital ceiling (-1 dBFS) + 10 ms edge
+      // crossfades BEFORE scheduling. This bounds dBFS peaks from generative transients
+      // that the DynamicsCompressor's 15-45 ms attack cannot catch. NOT an SPL guarantee.
+      const numCh = decoded.numberOfChannels;
+      const channels: Float32Array[] = [];
+      for (let c = 0; c < numCh; c++) channels.push(new Float32Array(decoded.getChannelData(c)));
+      const stats = applyLookaheadLimiter(channels, { sampleRate: decoded.sampleRate, ceilingDbFs: -1, lookaheadMs: 10, releaseMs: 120 }, this.limiterState);
+      applyEdgeFades(channels, Math.round(decoded.sampleRate * 0.01), true, true);
+      this.safetyStats.chunksProcessed++;
+      this.safetyStats.lastPeakInDbFs = stats.peakInDbFs;
+      this.safetyStats.lastPeakOutDbFs = stats.peakOutDbFs;
+      this.safetyStats.lastMaxGainReductionDb = stats.maxGainReductionDb;
 
+      const processed = this.audioContext.createBuffer(numCh, decoded.length, decoded.sampleRate);
+      for (let c = 0; c < numCh; c++) processed.copyToChannel(channels[c], c);
+
+      const source = this.audioContext.createBufferSource();
+      source.buffer = processed;
+      source.connect(this.outputNode);
+      this.scheduledSources.add(source);
+      source.onended = () => this.scheduledSources.delete(source);
+
+      const now = this.audioContext.currentTime;
       if (this.nextStartTime === 0) {
-        this.nextStartTime = this.audioContext.currentTime + this.bufferTime;
+        this.nextStartTime = now + this.bufferTime;
         setTimeout(() => {
           if (this.playbackState !== 'stopped') this.setPlaybackState('playing');
         }, this.bufferTime * 1000);
       }
-      if (this.nextStartTime < this.audioContext.currentTime) {
-        this.setPlaybackState('loading');
-        this.nextStartTime = 0;
-        return;
+      let startAt = this.nextStartTime;
+      if (startAt < now) {
+        // Underrun: do NOT drop the chunk and re-prime 2.2 s of silence (old behaviour).
+        // Resume promptly with the edge fade already applied; log as a deviation counter.
+        this.safetyStats.underrunResumptions++;
+        logService.addLog(this.model, 'GENERATIVE', 'Underrun Resumption', 'Late chunk scheduled promptly with edge fade instead of being dropped.');
+        startAt = now + 0.06;
+      } else if (this.scheduledSources.size > 1) {
+        // 10 ms overlap crossfade with the previous chunk (both edges faded above).
+        startAt = Math.max(startAt - 0.01, now + 0.02);
       }
-      source.start(this.nextStartTime);
-      this.nextStartTime += audioBuffer.duration;
-    } catch {
-      // ignore decode glitches on individual chunks
+      source.start(startAt);
+      this.nextStartTime = startAt + processed.duration;
+    } catch (err) {
+      // Tier-4: surface (don't swallow) decode/scheduling glitches in telemetry.
+      logService.addLog(this.model, 'GENERATIVE', 'Chunk Decode Error', err instanceof Error ? err.message : 'unknown chunk error');
     }
+  }
+
+  private stopScheduledSources() {
+    for (const s of this.scheduledSources) {
+      try { s.stop(); } catch { /* already ended */ }
+      try { s.disconnect(); } catch { /* noop */ }
+    }
+    this.scheduledSources.clear();
   }
 
   public get activePrompts() {
@@ -716,18 +889,18 @@ export class LiveMusicHelper extends EventTarget {
 
   private getPhaseDescription(): string {
     switch (this.activeProtocol) {
-      case 'Stall Settling':
-        return 'STALL SETTLING: Very sparse, unhurried nylon-string harp arpeggios, soft felt-piano chords, spacious wooden barn stillness.';
-      case 'Grooming & Bonding':
-        return 'GROOMING & BONDING: Warm conversational nylon harp, mellow sustained viola harmonies, gentle felt-piano chords in C major pentatonic.';
-      case 'Deep Rest':
-        return 'DEEP PARASYMPATHETIC REST: Soft sustained low cello and viola harmonies, ultra-gentle damped felt piano, slow breathing cadence.';
-      case 'Twilight Barn':
-        return 'TWILIGHT BARN: Warm wooden room resonance, delicate acoustic harp overtones, grounding low string pedal tones.';
-      case 'Equine Bodywork':
-        return 'EQUINE BODYWORK: Completely even, flat dynamics, predictable smooth phrasing, zero sudden changes.';
+      case 'Sparse Strings':
+        return 'SPARSE STRINGS: Very sparse, unhurried nylon-string harp arpeggios, soft felt-piano chords, spacious room stillness.';
+      case 'Warm Interplay':
+        return 'WARM INTERPLAY: Warm conversational nylon harp, mellow sustained viola harmonies, gentle felt-piano chords, pentatonic-prompted.';
+      case 'Low Density':
+        return 'LOW DENSITY: Soft sustained low cello and viola harmonies, ultra-gentle damped felt piano, slow phrasing.';
+      case 'Timber Twilight':
+        return 'TIMBER TWILIGHT: Warm room resonance flavour, delicate acoustic harp overtones, grounding low string pedal tones.';
+      case 'Sustained Bed':
+        return 'SUSTAINED BED: Completely even, flat dynamics, predictable smooth phrasing, no sudden changes intended.';
       default:
-        return 'EQUINE WELLNESS: Calm, unhurried 56 BPM acoustic composition in C major pentatonic with warm natural room resonance.';
+        return 'ABYSSAL ACOUSTIC: Slow-tempo setpoint (56 BPM; API >=60 with half-time prompting) acoustic composition, pentatonic-prompted, with warm room resonance flavour.';
     }
   }
 
@@ -744,9 +917,9 @@ export class LiveMusicHelper extends EventTarget {
 
     let base = `INSTRUMENTAL ONLY, NO VOCALS. GENRE: ${this.currentGenre}. MOOD: ${this.currentMood}. TONALITY: ${this.pentatonicFocus}, ${scaleLabel}. TEMPO: ${this.bpm} BPM (slow, unhurried half-time pulse). `;
     base += `HARMONIC VOICING: ${this.getHarmonicDescription()}. `;
-    base += `WELLNESS SCENE: ${this.getPhaseDescription()} `;
+    base += `PRESET: ${this.getPhaseDescription()} `;
     base +=
-      'ACOUSTIC PALETTE & PHRASING: Warm, gentle nylon-string acoustic harp arpeggios layered over soft, sustained low cello and viola harmonies with subtle felt-piano chords in C major pentatonic. Smooth, predictable phrasing with completely even, gentle dynamics and natural warm wooden barn room resonance, encouraging slow breathing and calm parasympathetic rest. ';
+      'ACOUSTIC PALETTE & PHRASING: Warm, gentle nylon-string acoustic harp arpeggios layered over soft, sustained low cello and viola harmonies with subtle felt-piano chords, pentatonic-prompted. Smooth, predictable phrasing with even, gentle dynamics intended and warm room resonance flavour. ';
 
     if (this.negativeFilterEnabled) {
       base +=
@@ -850,6 +1023,16 @@ export class LiveMusicHelper extends EventTarget {
       clearTimeout(this.structuralResetTimer);
       this.structuralResetTimer = null;
     }
+    if (this.pauseCleanupTimer) { clearTimeout(this.pauseCleanupTimer); this.pauseCleanupTimer = null; }
+    // Tier-1: fade out (0.25 s), THEN stop scheduled sources — no abrupt cut / tail.
+    try {
+      const t = this.audioContext.currentTime;
+      this.outputNode.gain.cancelScheduledValues(t);
+      this.outputNode.gain.setValueAtTime(this.outputNode.gain.value, t);
+      this.outputNode.gain.linearRampToValueAtTime(0, t + 0.25);
+    } catch { /* context closed */ }
+    if (this.stopFadeTimer) clearTimeout(this.stopFadeTimer);
+    this.stopFadeTimer = setTimeout(() => { this.stopScheduledSources(); this.limiterState.prevGain = 1; }, 300);
     if (this.session) {
       try {
         this.session.stop();
@@ -887,6 +1070,12 @@ export class LiveMusicHelper extends EventTarget {
     if (this.session) this.session.pause();
     this.setPlaybackState('paused');
     this.outputNode.gain.linearRampToValueAtTime(0, this.audioContext.currentTime + 0.8);
+    // After the fade, stop scheduled sources so they don't play silently into zero gain
+    // and leave a stale nextStartTime on resume.
+    if (this.pauseCleanupTimer) clearTimeout(this.pauseCleanupTimer);
+    this.pauseCleanupTimer = setTimeout(() => {
+      if (this.playbackState === 'paused') { this.stopScheduledSources(); this.nextStartTime = 0; this.limiterState.prevGain = 1; }
+    }, 850);
   }
 
   public async restart() {

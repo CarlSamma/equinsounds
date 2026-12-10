@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "0.2-->abyssal_motion",
+      "name": "abyssal-motion",
       "dependencies": {
         "@google/genai": "^1.0.0",
         "@types/express": "^5.0.6",

@@ -168,7 +168,7 @@ export class MidiParamKnob extends LitElement {
       );
     } else if (cc === this.cc) {
       const norm = value / 127;
-      this.setFromNormalized(norm);
+      this.setFromNormalized(norm, 'midi');
     }
   }
 
@@ -177,7 +177,7 @@ export class MidiParamKnob extends LitElement {
     return Math.max(0, Math.min(1, (this.value - this.min) / (this.max - this.min)));
   }
 
-  private setFromNormalized(norm: number) {
+  private setFromNormalized(norm: number, source: 'midi' | 'pointer' | 'wheel' | 'keyboard' | 'control' = 'control') {
     const clampedNorm = Math.max(0, Math.min(1, norm));
     const raw = this.min + clampedNorm * (this.max - this.min);
     const snapped = Math.round(raw / this.step) * this.step;
@@ -186,7 +186,7 @@ export class MidiParamKnob extends LitElement {
       this.value = next;
       (this as unknown as HTMLElement).dispatchEvent(
         new CustomEvent('value-changed', {
-          detail: { paramId: this.paramId, value: this.value },
+          detail: { paramId: this.paramId, value: this.value, source },
           bubbles: true,
           composed: true,
         }),
@@ -205,7 +205,7 @@ export class MidiParamKnob extends LitElement {
 
   private handlePointerMove = (e: PointerEvent) => {
     const delta = (this.dragStartY - e.clientY) / 140;
-    this.setFromNormalized(this.dragStartNorm + delta);
+    this.setFromNormalized(this.dragStartNorm + delta, 'pointer');
   };
 
   private handlePointerUp = () => {
@@ -217,17 +217,17 @@ export class MidiParamKnob extends LitElement {
     e.preventDefault();
     const dir = e.deltaY < 0 ? 1 : -1;
     const delta = (e.shiftKey ? 0.05 : 0.02) * dir;
-    this.setFromNormalized(this.normalized + delta);
+    this.setFromNormalized(this.normalized + delta, 'wheel');
   }
 
   private handleKeyDown(e: KeyboardEvent) {
     const delta = e.shiftKey ? 0.08 : 0.02;
     if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
       e.preventDefault();
-      this.setFromNormalized(this.normalized + delta);
+      this.setFromNormalized(this.normalized + delta, 'keyboard');
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
       e.preventDefault();
-      this.setFromNormalized(this.normalized - delta);
+      this.setFromNormalized(this.normalized - delta, 'keyboard');
     } else if (e.key === 'Backspace' || e.key === 'Delete') {
       e.preventDefault();
       this.value = this.defaultValue;

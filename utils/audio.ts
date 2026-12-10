@@ -2,21 +2,10 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
-*/
+ */
 
-interface AudioPcmBlob {
-  data: string;
-  mimeType: string;
-}
-
-function encode(bytes: Uint8Array) {
-  let binary = '';
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
+// (encode/createBlob removed in Tier-4 dead-code quarantine — unreferenced;
+//  they also carried a stale 16 kHz mimeType. Frozen WAV encoding lives in utils/Frozen.ts.)
 
 function decode(base64: string) {
   const binaryString = atob(base64);
@@ -26,20 +15,6 @@ function decode(base64: string) {
     bytes[i] = binaryString.charCodeAt(i);
   }
   return bytes;
-}
-
-function createBlob(data: Float32Array): AudioPcmBlob {
-  const l = data.length;
-  const int16 = new Int16Array(l);
-  for (let i = 0; i < l; i++) {
-    // convert float32 -1 to 1 to int16 -32768 to 32767
-    int16[i] = Math.max(-1, Math.min(1, data[i])) * 32767;
-  }
-
-  return {
-    data: encode(new Uint8Array(int16.buffer)),
-    mimeType: 'audio/pcm;rate=16000',
-  };
 }
 
 async function decodeAudioData(
@@ -61,7 +36,7 @@ async function decodeAudioData(
   for (let i = 0; i < l; i++) {
     dataFloat32[i] = dataInt16[i] / 32768.0;
   }
-  
+
   // Extract interleaved channels
   for (let i = 0; i < numChannels; i++) {
     const channelData = buffer.getChannelData(i);
@@ -73,4 +48,4 @@ async function decodeAudioData(
   return buffer;
 }
 
-export {createBlob, decode, decodeAudioData, encode};
+export { decode, decodeAudioData };

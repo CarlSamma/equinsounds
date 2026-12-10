@@ -7,9 +7,9 @@ import { customElement, property, state } from 'lit/decorators.js';
 import type { BreathPatternId } from '../types';
 
 const PATTERNS: Record<BreathPatternId, { inhale: number; hold: number; exhale: number; label: string }> = {
-  '4-2-6': { inhale: 4, hold: 2, exhale: 6, label: 'Parasympathetic 4-2-6' },
-  '4-4-4': { inhale: 4, hold: 4, exhale: 4, label: 'Box Calm 4-4-4' },
-  '5-0-5': { inhale: 5, hold: 0, exhale: 5, label: 'Coherent 5-0-5' },
+  '4-2-6': { inhale: 4, hold: 2, exhale: 6, label: 'Slow 4-2-6 (beats)' },
+  '4-4-4': { inhale: 4, hold: 4, exhale: 4, label: 'Box 4-4-4 (beats)' },
+  '5-0-5': { inhale: 5, hold: 0, exhale: 5, label: 'Even 5-0-5 (beats)' },
 };
 
 @customElement('breath-pacer')
@@ -149,7 +149,7 @@ export class BreathPacer extends LitElement {
     if (!this.running) return;
 
     const cfg = PATTERNS[this.pattern] || PATTERNS['4-2-6'];
-    // Sync gently to 56 BPM phrasing (1 beat = 60/bpm seconds, scaled calmly)
+    // Human-operator pacer: counts are BEATS (1 beat = 60/bpm s). At 56 BPM, 4-2-6 is a ~12.9 s cycle (~4.7/min). Equine entrainment untested.
     const beatSec = 60 / Math.max(40, this.bpm);
     const cycleSec = (cfg.inhale + cfg.hold + cfg.exhale) * beatSec;
     const elapsed = ((performance.now() - this.startTs) / 1000) % cycleSec;
@@ -218,6 +218,7 @@ export class BreathPacer extends LitElement {
               @click=${() => {
                 this.pattern = id;
                 this.startTs = performance.now();
+                (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('breath-config', { detail: { pattern: id, gentleSwayEnabled: this.gentleSwayEnabled, bpm: this.bpm }, bubbles: true, composed: true }));
               }}
             >
               ${id}
@@ -230,9 +231,12 @@ export class BreathPacer extends LitElement {
         <input
           type="checkbox"
           .checked=${this.gentleSwayEnabled}
-          @change=${(e: Event) => (this.gentleSwayEnabled = (e.target as HTMLInputElement).checked)}
+          @change=${(e: Event) => {
+          this.gentleSwayEnabled = (e.target as HTMLInputElement).checked;
+          (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('breath-config', { detail: { pattern: this.pattern, gentleSwayEnabled: this.gentleSwayEnabled, bpm: this.bpm }, bubbles: true, composed: true }));
+        }}
         />
-        <span>Gentle room air breath sync</span>
+        <span>Gentle room-air LPF sway (human pacer)</span>
       </label>
     `;
   }

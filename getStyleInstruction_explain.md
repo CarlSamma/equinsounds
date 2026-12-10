@@ -1,5 +1,7 @@
 # Understanding `getStyleInstruction`
 
+> **Historical / stale.** This describes an earlier `getStyleInstruction` (weight 1.5, pressure descriptions, techno examples). Current code: `utils/LiveMusicHelper.ts` `getStyleInstruction()` at weight 1.8 with Abyssal acoustic text. Trust the code, not this doc.
+
 `getStyleInstruction` is a private method within the `LiveMusicHelper` class. It serves as the **Context Aggregator** and **Prompt Engineer** for the generative audio model.
 
 Its primary function is to translate the current state of the application's UI (knobs, dropdowns, sliders, and buttons) into a single, cohesive natural language paragraph that guides the AI's overall aesthetic and musical behavior.

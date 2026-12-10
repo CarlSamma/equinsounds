@@ -105,7 +105,10 @@ export class LiveLogSidebar extends LitElement {
     return html`
       <div class="header">
         <span>Master Telemetry</span>
-        <button class="clear-btn" @click=${() => logService.clear()}>Purge</button>
+        <span>
+          <button class="clear-btn" title="Download telemetry log as JSON" @click=${() => logService.download()}>Export JSON</button>
+          <button class="clear-btn" @click=${() => logService.clear()}>Purge</button>
+        </span>
       </div>
       <div class="log-container">
         ${this.logs.map(log => html`

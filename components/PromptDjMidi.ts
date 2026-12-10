@@ -19,7 +19,8 @@ import './BreathPacer';
 import './PentatonicLattice';
 
 import { MidiDispatcher } from '../utils/MidiDispatcher';
-import type { PlaybackState, Prompt, LatentSeed } from '../types';
+import { AUDIO_PARAMS } from '../utils/Safety';
+import type { PlaybackState, Prompt, LatentSeed, ConditioningDspChangeDetail, LyriaParamChangeDetail } from '../types';
 import { LatentHistory } from './LatentHistory';
 
 const MIDI_MAP_STORAGE_KEY = 'equine_midi_cc_map_v1';
@@ -522,23 +523,41 @@ export class PromptDjMidi extends LitElement {
   @property({ type: Boolean }) public composingArrangement = false;
 
   @state() public audioLevel = 0;
-  @state() private activeScene: string | null = 'Stall Settling';
+  @state() private activeScene: string | null = 'Sparse Strings';
   @state() private showLogs = false;
   @state() private hoveredPromptId: string | null = null;
   @state() private timerActive = false;
   @state() private keyScaleActive = true;
   @state() private harmonicVibe = 0.45;
-  @state() private arrangementStyle = 'Equine Barn Sanctuary';
+  @state() private arrangementStyle = 'Timber Sanctuary';
 
-  // Lyria RealTime & Acoustic Conditioning Parameters
-  @state() private density = 0.36;
-  @state() private brightness = 0.34;
-  @state() private guidance = 5.2;
-  @state() private temperature = 0.35;
-  @state() private subRumbleCutHz = 70;
-  @state() private transientSoftenerHz = 5000;
-  @state() private dynamicEvenness = 0.85;
-  @state() private roomResonance = 0.45;
+  // Lyria RealTime & Acoustic Conditioning Parameters (defaults from AUDIO_PARAMS, utils/Safety.ts)
+  @state() private density = AUDIO_PARAMS.density.defaultValue;
+  @state() private brightness = AUDIO_PARAMS.brightness.defaultValue;
+  @state() private guidance = AUDIO_PARAMS.guidance.defaultValue;
+  @state() private temperature = AUDIO_PARAMS.temperature.defaultValue;
+  @state() private subRumbleCutHz = AUDIO_PARAMS.subRumbleCutHz.defaultValue;
+  @state() private transientSoftenerHz = AUDIO_PARAMS.transientSoftenerHz.defaultValue;
+  @state() private dynamicEvenness = AUDIO_PARAMS.dynamicEvenness.defaultValue;
+  @state() private roomResonance = AUDIO_PARAMS.roomResonance.defaultValue;
+
+  // Tier-1: master volume (0..1 digital gain) + calibration badge (set from index.tsx)
+  @property({ type: Number }) public masterVolume = 1;
+  @property({ type: String }) public calibrationLabel = 'Level UNCALIBRATED';
+
+  // Tier-2 frozen verification path (locked player; set from index.tsx)
+  @property({ type: String }) public frozenLabel = 'No frozen file loaded';
+  @state() private frozenDurationSec = 30;
+  @state() private frozenBusy = false;
+
+  // Tier-3 study session panel (set from index.tsx)
+  @property({ type: Boolean }) public studyActive = false;
+  @property({ type: String }) public studyLabel = 'No study session';
+  @state() private syncFlash = false;
+  @state() private studyHorseId = '';
+  @state() private studyOperatorId = '';
+  @state() private studyCondition = 'BLINDED-A';
+  @state() private studyObservation = '';
 
   @state() private muteDrums = true;
   @state() private muteBass = false;
@@ -648,32 +667,33 @@ export class PromptDjMidi extends LitElement {
     );
   }
 
-  private handleKnobParamChange(e: CustomEvent<{ paramId: string; value: number }>) {
+  private handleKnobParamChange(e: CustomEvent<{ paramId: string; value: number; source?: string }>) {
     const { paramId, value } = e.detail;
+    const source = e.detail.source ?? 'control';
     switch (paramId) {
       case 'subRumble':
         this.subRumbleCutHz = value;
-        this.dispatchEquineDsp('subRumbleCutHz', value);
+        this.dispatchConditioningDsp('subRumbleCutHz', value, source);
         break;
       case 'transientSoftener':
         this.transientSoftenerHz = value;
-        this.dispatchEquineDsp('transientSoftenerHz', value);
+        this.dispatchConditioningDsp('transientSoftenerHz', value, source);
         break;
       case 'dynamicEvenness':
         this.dynamicEvenness = value;
-        this.dispatchEquineDsp('dynamicEvenness', value);
+        this.dispatchConditioningDsp('dynamicEvenness', value, source);
         break;
       case 'roomResonance':
         this.roomResonance = value;
-        this.dispatchEquineDsp('roomResonance', value);
+        this.dispatchConditioningDsp('roomResonance', value, source);
         break;
       case 'guidance':
         this.guidance = value;
-        this.dispatchLyriaParam('guidance', value);
+        this.dispatchLyriaParam('guidance', value, source);
         break;
       case 'temperature':
         this.temperature = value;
-        this.dispatchLyriaParam('temperature', value);
+        this.dispatchLyriaParam('temperature', value, source);
         break;
     }
   }
@@ -687,14 +707,14 @@ export class PromptDjMidi extends LitElement {
 
     this.dispatchLyriaParam('density', this.density);
     this.dispatchLyriaParam('brightness', this.brightness);
-    this.dispatchEquineDsp('roomResonance', this.roomResonance);
-    this.dispatchEquineDsp('transientSoftenerHz', this.transientSoftenerHz);
+    this.dispatchConditioningDsp('roomResonance', this.roomResonance);
+    this.dispatchConditioningDsp('transientSoftenerHz', this.transientSoftenerHz);
   }
 
   private handleBreathSway(e: CustomEvent<number>) {
     const norm = e.detail; // 0..1 gentle breathing wave
     const modulatedCutoff = Math.round(this.transientSoftenerHz * (0.9 + norm * 0.14));
-    this.dispatchEquineDsp('transientSoftenerHz', modulatedCutoff);
+    this.dispatchConditioningDsp('transientSoftenerHz', modulatedCutoff);
   }
 
   private setScene(scene: string) {
@@ -703,35 +723,39 @@ export class PromptDjMidi extends LitElement {
     let pressure = 0.35;
     if (this.activeScene) {
       switch (this.activeScene) {
-        case 'Stall Settling':
+        case 'Sparse Strings':
           pressure = 0.25;
           this.density = 0.28;
           this.brightness = 0.3;
           this.roomResonance = 0.45;
+          this.dynamicEvenness = AUDIO_PARAMS.dynamicEvenness.defaultValue;
           this.transientSoftenerHz = 4600;
           break;
-        case 'Grooming & Bonding':
+        case 'Warm Interplay':
           pressure = 0.45;
           this.density = 0.42;
           this.brightness = 0.38;
           this.roomResonance = 0.4;
+          this.dynamicEvenness = AUDIO_PARAMS.dynamicEvenness.defaultValue;
           this.transientSoftenerHz = 5400;
           break;
-        case 'Deep Rest':
+        case 'Low Density':
           pressure = 0.2;
           this.density = 0.24;
           this.brightness = 0.24;
           this.roomResonance = 0.55;
+          this.dynamicEvenness = AUDIO_PARAMS.dynamicEvenness.defaultValue;
           this.transientSoftenerHz = 3600;
           break;
-        case 'Twilight Barn':
+        case 'Timber Twilight':
           pressure = 0.4;
           this.density = 0.35;
           this.brightness = 0.32;
           this.roomResonance = 0.65;
+          this.dynamicEvenness = AUDIO_PARAMS.dynamicEvenness.defaultValue;
           this.transientSoftenerHz = 4400;
           break;
-        case 'Equine Bodywork':
+        case 'Sustained Bed':
           pressure = 0.3;
           this.density = 0.32;
           this.brightness = 0.28;
@@ -741,9 +765,9 @@ export class PromptDjMidi extends LitElement {
       }
       this.dispatchLyriaParam('density', this.density);
       this.dispatchLyriaParam('brightness', this.brightness);
-      this.dispatchEquineDsp('roomResonance', this.roomResonance);
-      this.dispatchEquineDsp('transientSoftenerHz', this.transientSoftenerHz);
-      this.dispatchEquineDsp('dynamicEvenness', this.dynamicEvenness);
+      this.dispatchConditioningDsp('roomResonance', this.roomResonance);
+      this.dispatchConditioningDsp('transientSoftenerHz', this.transientSoftenerHz);
+      this.dispatchConditioningDsp('dynamicEvenness', this.dynamicEvenness);
     }
 
     (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('velvet-changed', { detail: pressure }));
@@ -754,12 +778,14 @@ export class PromptDjMidi extends LitElement {
     (this as unknown as HTMLElement).dispatchEvent(new CustomEvent(`${name}-changed`, { detail: value }));
   }
 
-  private dispatchLyriaParam(param: string, value: unknown) {
-    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('lyria-config-changed', { detail: { param, value } }));
+  private dispatchLyriaParam(param: string, value: unknown, source = 'control') {
+    const detail: LyriaParamChangeDetail = { param, value, source };
+    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('lyria-config-changed', { detail }));
   }
 
-  private dispatchEquineDsp(param: string, value: number) {
-    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('equine-dsp-changed', { detail: { param, value } }));
+  private dispatchConditioningDsp(param: string, value: number, source = 'control') {
+    const detail: ConditioningDspChangeDetail = { param, value, source };
+    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('conditioning-dsp-changed', { detail }));
   }
 
   private handleHarmonicChange(e: CustomEvent) {
@@ -788,6 +814,7 @@ export class PromptDjMidi extends LitElement {
   private startTimer() {
     if (this._timerIntervalId) return;
     this.timerActive = true;
+    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('timer-changed', { detail: { action: 'start', sessionMinutes: this.sessionMinutes } }));
     this._timerIntervalId = setInterval(() => {
       this.sessionMinutes += 1 / 60;
     }, 1000);
@@ -799,11 +826,13 @@ export class PromptDjMidi extends LitElement {
       clearInterval(this._timerIntervalId);
       this._timerIntervalId = null;
     }
+    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('timer-changed', { detail: { action: 'pause', sessionMinutes: this.sessionMinutes } }));
   }
 
   private stopTimer() {
     this.pauseTimer();
     this.sessionMinutes = 0;
+    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('timer-changed', { detail: { action: 'reset', sessionMinutes: 0 } }));
   }
 
   public pushSeed(seed: LatentSeed) {
@@ -829,7 +858,7 @@ export class PromptDjMidi extends LitElement {
 
     return html`
       <header id="top-bar">
-        <span class="brand-wordmark">Equine Calm</span>
+        <span class="brand-wordmark">Abyssal Motion</span>
 
         <div class="nav-center">
           <div class="transport-group">
@@ -852,14 +881,14 @@ export class PromptDjMidi extends LitElement {
             </button>
           </div>
 
-          <div class="bpm-control" title="Unhurried Equine Tempo (Shift+Click +/-4)">
+          <div class="bpm-control" title="Tempo setpoint (Shift+Click +/-4). Below 60 BPM the generation API receives 60 with half-time prompting; delivered tempo unmeasured.">
             <button type="button" class="bpm-btn" @click=${(e: MouseEvent) => this.updateBpm(-1, e)}>-</button>
             <span class="bpm-val">${this.bpm} BPM</span>
             <button type="button" class="bpm-btn" @click=${(e: MouseEvent) => this.updateBpm(1, e)}>+</button>
           </div>
 
-          <div class="scene-tabs" role="group" aria-label="Barn Wellness Scenes">
-            ${['Stall Settling', 'Grooming & Bonding', 'Deep Rest', 'Twilight Barn', 'Equine Bodywork'].map(
+          <div class="scene-tabs" role="group" aria-label="Creative Presets">
+            ${['Sparse Strings', 'Warm Interplay', 'Low Density', 'Timber Twilight', 'Sustained Bed'].map(
               (scene) => html`
                 <button
                   type="button"
@@ -872,7 +901,7 @@ export class PromptDjMidi extends LitElement {
             )}
           </div>
 
-          <div class="session-timer" title="Barn Relaxation Session Timer">
+          <div class="session-timer" title="Session Timer">
             <span class="timer-val">${min}:${sec.toString().padStart(2, '0')}</span>
             <button type="button" class="timer-ctrl-btn" @click=${this.toggleTimer} title=${this.timerActive ? 'Pause Timer' : 'Start Timer'}>
               ${this.timerActive
@@ -928,9 +957,12 @@ export class PromptDjMidi extends LitElement {
           <!-- Session Overview & AI Acoustic Curation Strip -->
           <section class="session-brief">
             <div class="brief-copy">
-              <h1 class="brief-title">Equine Barn Acoustic Sanctuary</h1>
+              <h1 class="brief-title">Abyssal Motion Studio</h1>
               <div class="brief-meta">
-                Instrumental only · C Major Pentatonic · ${this.bpm} BPM · Zero percussion, transients, or sub-bass rumble
+                Instrumental generative audio · Pentatonic-prompted · ${this.bpm} BPM setpoint (API ≥60 below 60; delivered tempo unmeasured) · Percussion/vocals/transients/sub-bass avoided by prompt + DSP defaults, not guaranteed
+              </div>
+              <div class="brief-meta">
+                Performance instrument — effects on horses have not been evaluated; not a veterinary treatment. Near horses: monitor, keep level modest, speaker out of reach, allow moving away, stop on stress signs.
               </div>
             </div>
 
@@ -943,7 +975,7 @@ export class PromptDjMidi extends LitElement {
                 <option value="Serene & Grounding">Serene &amp; Grounding</option>
                 <option value="Warm Twilight Rest">Warm Twilight Rest</option>
                 <option value="Gentle Barn Awakening">Gentle Barn Awakening</option>
-                <option value="Deep Parasympathetic Calm">Deep Parasympathetic Calm</option>
+                <option value="Deep Sustained Calm">Deep Sustained Calm</option>
               </select>
 
               <select
@@ -951,12 +983,12 @@ export class PromptDjMidi extends LitElement {
                 aria-label="Arrangement Preset"
                 @change=${(e: Event) => (this.arrangementStyle = (e.target as HTMLSelectElement).value)}
               >
-                <option value="Equine Barn Sanctuary">Equine Barn Sanctuary</option>
-                <option value="Stall Settling">Stall Settling</option>
-                <option value="Grooming & Bonding">Grooming &amp; Bonding</option>
-                <option value="Deep Parasympathetic Rest">Deep Parasympathetic Rest</option>
-                <option value="Twilight Pasture">Twilight Pasture</option>
-                <option value="Equine Bodywork">Equine Bodywork</option>
+                <option value="Timber Sanctuary">Timber Sanctuary</option>
+                <option value="Sparse Strings">Sparse Strings</option>
+                <option value="Warm Interplay">Warm Interplay</option>
+                <option value="Low Density">Low Density</option>
+                <option value="Timber Twilight">Timber Twilight</option>
+                <option value="Sustained Bed">Sustained Bed</option>
               </select>
 
               <button
@@ -968,6 +1000,144 @@ export class PromptDjMidi extends LitElement {
                 ${this.composingArrangement ? 'Composing...' : 'Compose Arrangement'}
               </button>
             </div>
+          </section>
+
+          <!-- Tier-2 Frozen Verification Path: capture a live segment as a hashed WAV,
+               or replay a frozen file through the locked player. No MIDI/curation here. -->
+          <section class="panel" aria-label="Frozen verification playback">
+            <div class="panel-header">
+              <div class="panel-title-wrap">
+                <h2 class="panel-title">Frozen Verification Audio</h2>
+                <span class="panel-sub">Locked player — the only path eligible for scientific verification. Live generation is never a trial dose.</span>
+              </div>
+            </div>
+            <div class="guard-bar">
+              <div class="control-group">
+                <label class="panel-sub" for="frozen-file">Frozen WAV:</label>
+                <input
+                  id="frozen-file"
+                  type="file"
+                  accept="audio/wav,.wav"
+                  aria-label="Load frozen WAV file"
+                  @change=${async (e: Event) => {
+                    const file = (e.target as HTMLInputElement).files?.[0];
+                    if (!file) return;
+                    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('frozen-file-selected', { detail: file }));
+                  }}
+                />
+                <button
+                  type="button"
+                  class="btn-small"
+                  ?disabled=${this.frozenBusy}
+                  title="Record the current live output for the selected duration, then download a hashed WAV + JSON manifest"
+                  @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('freeze-capture', { detail: this.frozenDurationSec }))}
+                >
+                  ${this.frozenBusy ? 'Capturing…' : 'Freeze current output'}
+                </button>
+                <select
+                  aria-label="Freeze capture duration"
+                  @change=${(e: Event) => (this.frozenDurationSec = Number((e.target as HTMLSelectElement).value))}
+                >
+                  <option value="30" ?selected=${this.frozenDurationSec === 30}>30 s</option>
+                  <option value="60" ?selected=${this.frozenDurationSec === 60}>60 s</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn-small"
+                  title="Stop frozen playback"
+                  @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('frozen-stop'))}
+                >
+                  Stop frozen
+                </button>
+              </div>
+              <span class="panel-sub">${this.frozenLabel}</span>
+            </div>
+            <div class="panel-sub">
+              Freeze captures post-DSP audio (master volume baked in — recorded in the manifest). Verify any frozen file with
+              <code>npm run verify:rig</code> before labelling tempo/scale; delivered tempo/pitch remain unmeasured until analyzed.
+            </div>
+          </section>
+
+          <!-- Tier-3 Study Session: persistent ISO-timestamped logging (server JSONL + local export).
+               Pseudonymise horse_id. Use blinded condition codes for trials. -->
+          <section class="panel" aria-label="Study session logging">
+            <div class="panel-header">
+              <div class="panel-title-wrap">
+                <h2 class="panel-title">Study Session Log</h2>
+                <span class="panel-sub">ISO + monotonic timestamps · server append-only JSONL · AI curation + seed injection blocked while active (deviations logged)</span>
+              </div>
+            </div>
+            <div class="guard-bar">
+              <div class="control-group">
+                <input type="text" placeholder="horse_id (pseudonym)" aria-label="Pseudonymised horse ID" .value=${this.studyHorseId} @input=${(e: Event) => (this.studyHorseId = (e.target as HTMLInputElement).value)} />
+                <input type="text" placeholder="operator_id" aria-label="Operator ID" .value=${this.studyOperatorId} @input=${(e: Event) => (this.studyOperatorId = (e.target as HTMLInputElement).value)} />
+                <select aria-label="Condition code" @change=${(e: Event) => (this.studyCondition = (e.target as HTMLSelectElement).value)}>
+                  <option value="BLINDED-A" ?selected=${this.studyCondition === 'BLINDED-A'}>BLINDED-A</option>
+                  <option value="BLINDED-B" ?selected=${this.studyCondition === 'BLINDED-B'}>BLINDED-B</option>
+                  <option value="SHAM-SILENCE" ?selected=${this.studyCondition === 'SHAM-SILENCE'}>SHAM-SILENCE</option>
+                  <option value="FROZEN" ?selected=${this.studyCondition === 'FROZEN'}>FROZEN</option>
+                  <option value="LIVE-STUDIO" ?selected=${this.studyCondition === 'LIVE-STUDIO'}>LIVE-STUDIO</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn-small"
+                  ?disabled=${this.studyActive}
+                  @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('study-start', { detail: { horseId: this.studyHorseId, operatorId: this.studyOperatorId, conditionCode: this.studyCondition } }))}
+                >
+                  Start session
+                </button>
+                <button
+                  type="button"
+                  class="btn-small"
+                  ?disabled=${!this.studyActive}
+                  title="Flash + click sync marker for video/ECG/SPL alignment; logged with wall + monotonic time"
+                  @click=${() => {
+                    this.syncFlash = true;
+                    setTimeout(() => (this.syncFlash = false), 250);
+                    (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('study-sync'));
+                  }}
+                >
+                  Sync marker
+                </button>
+                <button
+                  type="button"
+                  class="btn-small"
+                  ?disabled=${!this.studyActive}
+                  @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('study-stop', { detail: { reason: 'operator-stop' } }))}
+                >
+                  Stop &amp; export
+                </button>
+                <button type="button" class="btn-small" @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('study-export', { detail: { format: 'json' } }))}>Export JSON</button>
+                <button type="button" class="btn-small" @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('study-export', { detail: { format: 'csv' } }))}>Export CSV</button>
+              </div>
+              <span class="panel-sub">${this.studyLabel}</span>
+            </div>
+            <div class="guard-bar">
+              <div class="control-group">
+                <input type="text" placeholder="observation note (ethogram code + free text)" aria-label="Ethogram observation note" .value=${this.studyObservation} @input=${(e: Event) => (this.studyObservation = (e.target as HTMLInputElement).value)} />
+                <button
+                  type="button"
+                  class="btn-small"
+                  ?disabled=${!this.studyActive}
+                  @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('study-observation', { detail: { note: this.studyObservation } }))}
+                >
+                  Log observation
+                </button>
+                <label class="panel-sub" for="slm-file">SLM log:</label>
+                <input
+                  id="slm-file"
+                  type="file"
+                  accept=".csv,.json,.txt,text/csv,application/json,text/plain"
+                  aria-label="Import sound level meter log file"
+                  @change=${(e: Event) => {
+                    const file = (e.target as HTMLInputElement).files?.[0];
+                    if (file) (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('study-slm-selected', { detail: file }));
+                  }}
+                />
+              </div>
+              <span class="panel-sub">Rendered audio: use Freeze (above) during a session — its SHA-256 is logged here.</span>
+            </div>
+            ${this.syncFlash ? html`<div aria-hidden="true" style="position:fixed;inset:0;background:#fff;z-index:9999;pointer-events:none;"></div>` : ''}
           </section>
 
           <!-- Row 1: 6 Rotary MIDI Acoustic Stem Knobs -->
@@ -1003,12 +1173,12 @@ export class PromptDjMidi extends LitElement {
             </div>
           </section>
 
-          <!-- Row 2: Creative Spatial XY Pad, Parasympathetic Breath Pacer, & C Major Pentatonic Lattice -->
+          <!-- Row 2: Creative Spatial XY Pad, Human Breath Pacer, & Pentatonic Lattice -->
           <section class="creative-row">
             <div class="panel">
               <div class="panel-header">
                 <div class="panel-title-wrap">
-                  <h2 class="panel-title">Barn Acoustic Space</h2>
+                  <h2 class="panel-title">Acoustic Space</h2>
                   <span class="panel-sub">2D Intimacy &amp; Warmth Field</span>
                 </div>
               </div>
@@ -1024,8 +1194,8 @@ export class PromptDjMidi extends LitElement {
             <div class="panel">
               <div class="panel-header">
                 <div class="panel-title-wrap">
-                  <h2 class="panel-title">Equine Breath Pacer</h2>
-                  <span class="panel-sub">Co-regulation cadence</span>
+                  <h2 class="panel-title">Breath Pacer</h2>
+                  <span class="panel-sub">Human-operator cadence · equine entrainment untested</span>
                 </div>
               </div>
               <breath-pacer .bpm=${this.bpm} @breath-sway=${this.handleBreathSway}></breath-pacer>
@@ -1035,7 +1205,7 @@ export class PromptDjMidi extends LitElement {
               <div class="panel-header">
                 <div class="panel-title-wrap">
                   <h2 class="panel-title">C Major Pentatonic Lattice</h2>
-                  <span class="panel-sub">Click notes to audition through barn reverb</span>
+                  <span class="panel-sub">Click notes to audition through studio reverb</span>
                 </div>
               </div>
               <pentatonic-lattice
@@ -1047,13 +1217,13 @@ export class PromptDjMidi extends LitElement {
             </div>
           </section>
 
-          <!-- Row 3: Equine-Safe Conditioning MIDI Knob Rack & Spectral Bus -->
+          <!-- Row 3: Conditioning MIDI Knob Rack & Spectral Bus -->
           <section class="rack-row">
             <div class="panel">
               <div class="panel-header">
                 <div class="panel-title-wrap">
-                  <h2 class="panel-title">Equine Safety &amp; Acoustic Conditioning</h2>
-                  <span class="panel-sub">Real-time Web Audio DSP + Synthesis MIDI Knobs</span>
+                  <h2 class="panel-title">Acoustic Conditioning</h2>
+                  <span class="panel-sub">Real-time Web Audio DSP + Synthesis MIDI Knobs · intended reduction, not a safety guarantee; no calibrated SPL ceiling yet</span>
                 </div>
               </div>
 
@@ -1062,9 +1232,9 @@ export class PromptDjMidi extends LitElement {
                   paramId="subRumble"
                   label="Rumble Cut"
                   .value=${this.subRumbleCutHz}
-                  .defaultValue=${70}
-                  .min=${35}
-                  .max=${150}
+                  .defaultValue=${AUDIO_PARAMS.subRumbleCutHz.defaultValue}
+                  .min=${AUDIO_PARAMS.subRumbleCutHz.uiMin}
+                  .max=${AUDIO_PARAMS.subRumbleCutHz.uiMax}
                   .step=${1}
                   unit="Hz"
                   .decimals=${0}
@@ -1078,9 +1248,9 @@ export class PromptDjMidi extends LitElement {
                   paramId="transientSoftener"
                   label="Transient Soft"
                   .value=${this.transientSoftenerHz}
-                  .defaultValue=${5000}
-                  .min=${2000}
-                  .max=${9000}
+                  .defaultValue=${AUDIO_PARAMS.transientSoftenerHz.defaultValue}
+                  .min=${AUDIO_PARAMS.transientSoftenerHz.uiMin}
+                  .max=${AUDIO_PARAMS.transientSoftenerHz.uiMax}
                   .step=${50}
                   unit="Hz"
                   .decimals=${0}
@@ -1094,9 +1264,9 @@ export class PromptDjMidi extends LitElement {
                   paramId="dynamicEvenness"
                   label="Even Dynamics"
                   .value=${this.dynamicEvenness}
-                  .defaultValue=${0.85}
-                  .min=${0}
-                  .max=${1}
+                  .defaultValue=${AUDIO_PARAMS.dynamicEvenness.defaultValue}
+                  .min=${AUDIO_PARAMS.dynamicEvenness.uiMin}
+                  .max=${AUDIO_PARAMS.dynamicEvenness.uiMax}
                   .step=${0.01}
                   unit="%"
                   color="#7fa68a"
@@ -1107,11 +1277,11 @@ export class PromptDjMidi extends LitElement {
 
                 <midi-param-knob
                   paramId="roomResonance"
-                  label="Barn Room"
+                  label="Room"
                   .value=${this.roomResonance}
-                  .defaultValue=${0.45}
-                  .min=${0}
-                  .max=${1}
+                  .defaultValue=${AUDIO_PARAMS.roomResonance.defaultValue}
+                  .min=${AUDIO_PARAMS.roomResonance.uiMin}
+                  .max=${AUDIO_PARAMS.roomResonance.uiMax}
                   .step=${0.01}
                   unit="%"
                   color="#d4a359"
@@ -1124,9 +1294,9 @@ export class PromptDjMidi extends LitElement {
                   paramId="guidance"
                   label="Predictability"
                   .value=${this.guidance}
-                  .defaultValue=${5.2}
-                  .min=${1}
-                  .max=${6}
+                  .defaultValue=${AUDIO_PARAMS.guidance.defaultValue}
+                  .min=${AUDIO_PARAMS.guidance.uiMin}
+                  .max=${AUDIO_PARAMS.guidance.uiMax}
                   .step=${0.1}
                   .decimals=${1}
                   color="#b89872"
@@ -1139,9 +1309,9 @@ export class PromptDjMidi extends LitElement {
                   paramId="temperature"
                   label="Phrase Drift"
                   .value=${this.temperature}
-                  .defaultValue=${0.35}
-                  .min=${0.1}
-                  .max=${1.0}
+                  .defaultValue=${AUDIO_PARAMS.temperature.defaultValue}
+                  .min=${AUDIO_PARAMS.temperature.uiMin}
+                  .max=${AUDIO_PARAMS.temperature.uiMax}
                   .step=${0.02}
                   .decimals=${2}
                   color="#9e8c76"
@@ -1161,7 +1331,7 @@ export class PromptDjMidi extends LitElement {
                       this.dispatchLyriaParam('muteDrums', this.muteDrums);
                     }}
                   >
-                    ${this.muteDrums ? 'No Percussion: Locked' : 'Percussion: Allowed'}
+                    ${this.muteDrums ? 'Percussion muted (default)' : 'Percussion allowed'}
                   </button>
                   <button
                     type="button"
@@ -1177,13 +1347,51 @@ export class PromptDjMidi extends LitElement {
 
                 <span class="panel-sub">${this.keyScaleActive ? this.activeScaleLabel : 'OPEN_PENTATONIC'} · 48 kHz</span>
               </div>
+
+              <div class="guard-bar" aria-label="Master volume and calibration">
+                <div class="control-group">
+                  <label class="panel-sub" for="master-volume">Master volume ${Math.round(this.masterVolume * 100)}%</label>
+                  <input
+                    id="master-volume"
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    .value=${String(Math.round(this.masterVolume * 100))}
+                    aria-label="Master volume (digital gain, not SPL)"
+                    title="Digital master gain after the compressor. Not an SPL-at-ear calibration."
+                    @input=${(e: Event) => {
+                      const v = Number((e.target as HTMLInputElement).value) / 100;
+                      this.masterVolume = v;
+                      (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('master-volume-changed', { detail: v }));
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="btn-small"
+                    title="Play 1 kHz reference tone through the full chain for SPL-meter calibration at 1 m"
+                    @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('calibration-tone'))}
+                  >
+                    Cal. tone
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-small"
+                    title="Record measured SPL at 1 m for the calibration tone (reference only; no automatic gain change)"
+                    @click=${() => (this as unknown as HTMLElement).dispatchEvent(new CustomEvent('calibration-record'))}
+                  >
+                    Calibrate…
+                  </button>
+                </div>
+                <span class="panel-sub">${this.calibrationLabel}</span>
+              </div>
             </div>
 
             <div class="panel">
               <div class="panel-header">
                 <div class="panel-title-wrap">
                   <h2 class="panel-title">Spectral Bus EQ</h2>
-                  <span class="panel-sub">Three-band acoustic warmth contour</span>
+                  <span class="panel-sub">Two EQ bands + Air Ceiling (shares the Transient Soft LPF — last writer wins)</span>
                 </div>
               </div>
 

@@ -4,6 +4,7 @@
  */
 import { css, html, LitElement } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { EQ_UI_DEFAULTS } from '../utils/Safety';
 
 @customElement('live-equalizer')
 export class LiveEqualizer extends LitElement {
@@ -84,9 +85,11 @@ export class LiveEqualizer extends LitElement {
   `;
 
   @property({ type: Number }) audioLevel = 0;
-  @state() private low = 0.66;
-  @state() private mid = 0.66;
-  @state() private high = 0.58;
+  // Defaults reproduce helper boot state (EQ 0 dB; Air Ceiling -> 5000 Hz LPF).
+  // index.tsx dispatches these to the helper on startup (boot-state sync, Tier 1).
+  @state() private low = EQ_UI_DEFAULTS.low;
+  @state() private mid = EQ_UI_DEFAULTS.mid;
+  @state() private high = EQ_UI_DEFAULTS.high;
 
   private handlePointerDown(e: PointerEvent, band: 'low' | 'mid' | 'high') {
     e.preventDefault();
@@ -118,7 +121,7 @@ export class LiveEqualizer extends LitElement {
   }
 
   private handleDoubleClick(band: 'low' | 'mid' | 'high') {
-    const val = band === 'high' ? 0.58 : 0.66;
+    const val = band === 'high' ? EQ_UI_DEFAULTS.high : band === 'low' ? EQ_UI_DEFAULTS.low : EQ_UI_DEFAULTS.mid;
     if (band === 'low') this.low = val;
     if (band === 'mid') this.mid = val;
     if (band === 'high') this.high = val;

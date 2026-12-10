@@ -8,9 +8,11 @@ export class AudioAnalyser extends EventTarget {
   readonly node: AnalyserNode;
   private readonly freqData: Uint8Array;
   private rafId: number | null = null;
-  constructor(context: AudioContext) {
+  constructor(context: AudioContext, externalNode?: AnalyserNode) {
     super();
-    this.node = context.createAnalyser();
+    // Tier-1: prefer the helper's POST-DSP tap so the meter shows what is actually
+    // heard (post compressor/limiter/master gain), not the pre-DSP source tap.
+    this.node = externalNode ?? context.createAnalyser();
     this.node.fftSize = 256; // Smaller FFT for snappier EQ
     this.node.smoothingTimeConstant = 0.8;
     this.freqData = new Uint8Array(this.node.frequencyBinCount);

@@ -5,6 +5,9 @@ import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, MusicGenerationMode, Scale, ThinkingLevel, Type } from '@google/genai';
 import type { LiveMusicGenerationConfig, LiveMusicServerMessage, LiveMusicSession } from '@google/genai';
+import { AUDIO_PARAMS } from './utils/Safety.ts';
+import { mkdirSync, appendFileSync, readFileSync, existsSync } from 'fs';
+import { sanitizeSessionId, eventsToCsv } from './utils/StudyLog.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,24 +45,24 @@ function createClients() {
 const { ai, liveAi } = createClients();
 
 const STYLE_INSTRUCTIONS: Record<string, string> = {
-  'Equine Barn Sanctuary':
-    'Deeply calming, slow acoustic composition at 56 BPM designed for equine wellness and barn relaxation. Warm nylon-string acoustic harp arpeggios layered over soft sustained low cello and viola harmonies with subtle felt-piano chords in C major pentatonic. Smooth predictable phrasing, completely even gentle dynamics, natural warm wooden room resonance.',
-  'Stall Settling':
-    'Ultra-sparse, unhurried nylon-string harp arpeggios and gentle felt-piano chords with generous space between phrases, soft warm wooden barn acoustics, zero sudden changes.',
-  'Grooming & Bonding':
-    'Warm conversational interplay between gentle fingerpicked acoustic harp, mellow sustained viola harmonies, and soft felt-piano chords in C major pentatonic.',
-  'Deep Parasympathetic Rest':
-    'Slow, grounding low cello and viola pedal harmonies beneath quiet, predictable felt-piano voicings and softly damped harp notes with low-frequency warmth and zero transients.',
-  'Twilight Pasture':
-    'Warm sunset acoustic resonance: rich timber room bloom, delicate nylon harp harmonics, sustained low strings, and unhurried 56 BPM breathing cadence.',
-  'Equine Bodywork':
-    'Completely even, flat-dynamic sustained cello and viola intervals paired with gentle repeating harp arpeggios for steady myofascial and parasympathetic relaxation.',
+  'Timber Sanctuary':
+    'Slow acoustic composition at a 56 BPM setpoint (generation API receives >=60 BPM with half-time prompting; delivered tempo unmeasured). Warm nylon-string acoustic harp arpeggios layered over soft sustained low cello and viola harmonies with subtle felt-piano chords, pentatonic-prompted. Smooth phrasing, even gentle dynamics, warm room resonance flavour.',
+  'Sparse Strings':
+    'Ultra-sparse, unhurried nylon-string harp arpeggios and gentle felt-piano chords with generous space between phrases, soft room acoustics, no sudden changes intended.',
+  'Warm Interplay':
+    'Warm conversational interplay between gentle fingerpicked acoustic harp, mellow sustained viola harmonies, and soft felt-piano chords, pentatonic-prompted.',
+  'Low Density':
+    'Slow, grounding low cello and viola pedal harmonies beneath quiet, predictable felt-piano voicings and softly damped harp notes with low-frequency warmth and few transients intended.',
+  'Timber Twilight':
+    'Warm sunset acoustic resonance: rich timber room bloom, delicate nylon harp harmonics, sustained low strings, and unhurried phrasing at the tempo setpoint.',
+  'Sustained Bed':
+    'Completely even, flat-dynamic sustained cello and viola intervals paired with gentle repeating harp arpeggios.',
 };
 
-const EQUINE_WELLNESS_SYSTEM_KNOWLEDGE = `You are a master acoustic composer and sound therapist specializing in equine wellness, barn acoustics, and parasympathetic nervous-system regulation:
-- INSTRUMENTATION: Warm, gentle nylon-string acoustic harp arpeggios, soft sustained low cello harmonies, warm mellow viola layers, subtle felt-piano chords (hammer felt damped), and natural warm wooden barn room resonance.
-- TONALITY & TEMPO: Grounded in C major pentatonic (C, D, E, G, A) or gentle consonant major/pentatonic voicings at a deeply unhurried 56 BPM. Smooth, predictable phrasing with completely even, gentle dynamics.
-- STRICT SAFETY EXCLUSIONS (NEVER suggest): vocals, singing, humming, percussion, drums, cymbals, shakers, handclaps, sudden volume swells, crescendos, sharp high-frequency transients, harsh plucked attack, distortion, brass, synths, or heavy sub-bass rumble below 60Hz.`;
+const ACOUSTIC_SYSTEM_KNOWLEDGE = `You are a master acoustic composer constrained to calm, sparse acoustic timbres for a generative performance studio:
+- INSTRUMENTATION: Warm, gentle nylon-string acoustic harp arpeggios, soft sustained low cello harmonies, warm mellow viola layers, subtle felt-piano chords (hammer felt damped), and natural warm room resonance flavour.
+- TONALITY & TEMPO: Pentatonic-prompted (C, D, E, G, A) or gentle consonant voicings at a slow tempo setpoint (default 56 BPM; the generation API floors numeric BPM at 60 with half-time prompting). Smooth phrasing with even, gentle dynamics intended.
+- EXCLUSIONS TO AVOID (prompt intentions, not guarantees): vocals, singing, humming, percussion, drums, cymbals, shakers, handclaps, sudden volume swells, crescendos, sharp high-frequency transients, harsh plucked attack, distortion, brass, synths, or heavy sub-bass rumble below 60Hz.`;
 
 function clampString(val: unknown, fallback: string, maxLen = 200): string {
   if (typeof val !== 'string') return fallback;
@@ -174,6 +177,46 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  // ---- Tier-4 endpoint hardening ----
+  // Optional shared token: if STUDY_TOKEN is set, /api/curate/*, /api/study/* and the
+  // WS upgrade require it (header x-study-token / Authorization: Bearer / ?token=).
+  // If unset, local-dev behaviour is unchanged but a startup warning is printed.
+  const STUDY_TOKEN = process.env.STUDY_TOKEN?.trim() || '';
+  if (!STUDY_TOKEN) console.warn('[security] STUDY_TOKEN not set — API/WS endpoints are unauthenticated (local dev only).');
+  const tokenOk = (req: { header(n: string): string | undefined; query: Record<string, unknown> }) => {
+    if (!STUDY_TOKEN) return true;
+    const bearer = req.header('authorization')?.replace(/^Bearer\s+/i, '');
+    const tok = req.header('x-study-token') || bearer || (typeof req.query.token === 'string' ? req.query.token : undefined);
+    return tok === STUDY_TOKEN;
+  };
+  const requireToken: express.RequestHandler = (req, res, next) => {
+    if (tokenOk(req)) return next();
+    res.status(401).json({ error: 'Unauthorized: STUDY_TOKEN required (x-study-token header).' });
+  };
+  // Sliding-window per-IP rate limiter (no deps).
+  const rateBuckets = new Map<string, number[]>();
+  const rateLimit = (maxPerMin: number, label: string): express.RequestHandler => (req, res, next) => {
+    const key = `${label}:${req.ip ?? 'unknown'}`;
+    const now = Date.now();
+    const arr = (rateBuckets.get(key) ?? []).filter((t) => now - t < 60_000);
+    if (arr.length >= maxPerMin) { res.setHeader('Retry-After', '60'); res.status(429).json({ error: `Rate limit exceeded (${label}).` }); return; }
+    arr.push(now);
+    rateBuckets.set(key, arr);
+    next();
+  };
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      timeIso: new Date().toISOString(),
+      models: { live: LIVE_MUSIC_MODEL, reasoning: REASONING_MODEL },
+      vocalizationAllowed: process.env.ALLOW_VOCALIZATION === '1',
+      studyAuthEnabled: !!STUDY_TOKEN,
+    });
+  });
+  app.use('/api/curate', requireToken, rateLimit(30, 'curate'));
+  app.use('/api/study', requireToken, rateLimit(600, 'study'));
+
   app.post('/api/curate/prompts', async (req, res) => {
     if (!ai) {
       res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
@@ -182,7 +225,7 @@ async function startServer() {
 
     const body = req.body ?? {};
     const category = clampString(body.category, 'Nylon Harp & Acoustic Strings', 100);
-    const genre = clampString(body.genre, 'Equine Wellness Acoustic', 100);
+    const genre = clampString(body.genre, 'Abyssal Acoustic', 100);
     const mood = clampString(body.mood, 'Serene & Grounding', 100);
     const key = clampString(body.key, 'C', 20);
     const scale = clampString(body.scale, 'Major Pentatonic', 40);
@@ -194,11 +237,11 @@ async function startServer() {
         ai.models.generateContent({
           model: REASONING_MODEL,
           contents: `Generate ${count} deeply calming, instrumental-only acoustic Lyria prompt tag(s) for category: "${category}".
-            CONTEXT: Genre "${genre}", Mood "${mood}", Key "${key} ${scale}", Slow Tempo 56 BPM.
-            REQUIREMENTS: Strictly no percussion, no drums, no vocals, no sharp transients, no heavy sub-bass rumble. Each tag should be 5-12 words describing warm acoustic instruments (nylon harp, cello, viola, felt piano) and gentle room resonance tailored for equine parasympathetic rest.
+            CONTEXT: Genre "${genre}", Mood "${mood}", Key "${key} ${scale}", Tempo setpoint 56 BPM (API sent >=60 with half-time prompting).
+            REQUIREMENTS: Avoid percussion, drums, vocals, sharp transients, and heavy sub-bass (prompt intentions, not guarantees). Each tag should be 5-12 words describing warm acoustic instruments (nylon harp, cello, viola, felt piano) and gentle room resonance.
             Return JSON with "tags" array (${count} strings) and "musicalReasoning" string.`,
           config: {
-            systemInstruction: EQUINE_WELLNESS_SYSTEM_KNOWLEDGE,
+            systemInstruction: ACOUSTIC_SYSTEM_KNOWLEDGE,
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: {
@@ -227,7 +270,7 @@ async function startServer() {
       res.json({
         tags: normalizedTags,
         musicalReasoning:
-          typeof data.musicalReasoning === 'string' ? data.musicalReasoning.trim() : 'Equine acoustic refinement',
+          typeof data.musicalReasoning === 'string' ? data.musicalReasoning.trim() : 'Acoustic refinement',
       });
     } catch (err: unknown) {
       const { status, message } = extractErrorDetails(err, 'Prompt curation failed.');
@@ -243,22 +286,22 @@ async function startServer() {
     }
 
     const body = req.body ?? {};
-    const style = clampString(body.style, 'Equine Barn Sanctuary', 60);
-    const genre = clampString(body.genre, 'Equine Wellness Acoustic', 100);
+    const style = clampString(body.style, 'Timber Sanctuary', 60);
+    const genre = clampString(body.genre, 'Abyssal Acoustic', 100);
     const mood = clampString(body.mood, 'Serene & Grounding', 100);
     const key = clampString(body.key, 'C', 20);
     const scale = clampString(body.scale, 'Major Pentatonic', 40);
-    const bpm = clampNumber(body.bpm, 40, 120) ?? 56;
-    const instruction = STYLE_INSTRUCTIONS[style] || STYLE_INSTRUCTIONS['Equine Barn Sanctuary'];
+    const bpm = clampNumber(body.bpm, AUDIO_PARAMS.bpm.helperMin, AUDIO_PARAMS.bpm.helperMax) ?? AUDIO_PARAMS.bpm.defaultValue;
+    const instruction = STYLE_INSTRUCTIONS[style] || STYLE_INSTRUCTIONS['Timber Sanctuary'];
 
     try {
       const response = await withRetry(() =>
         ai.models.generateContent({
           model: REASONING_MODEL,
-          contents: `Generate a cohesive 6-slot instrumental-only acoustic arrangement for equine wellness and barn relaxation.
+          contents: `Generate a cohesive 6-slot instrumental-only acoustic arrangement for a generative performance studio.
             CONTEXT: Genre "${genre}", Mood "${mood}", Key "${key} ${scale}", Tempo ${bpm} BPM.
             SCENE PRESET: ${style}. (${instruction})
-            STRICT RULE: Zero percussion, zero drums, zero cymbals, zero vocals, zero sudden swells, zero sharp high-frequency transients, zero heavy sub-bass rumble.
+            AVOID (prompt intentions, not guarantees): percussion, drums, cymbals, vocals, sudden swells, sharp high-frequency transients, heavy sub-bass rumble.
             
             SLOTS (each 6-14 words describing acoustic timbre, soft dynamics, and natural warm room resonance):
             1. Harp (Warm gentle nylon-string acoustic harp arpeggios)
@@ -270,7 +313,7 @@ async function startServer() {
             
             Return JSON with "rhythm" (3 strings for slots 1-3), "melodic" (2 strings for slots 4-5), "atmosphere" (1 string for slot 6), and "reasoning".`,
           config: {
-            systemInstruction: EQUINE_WELLNESS_SYSTEM_KNOWLEDGE,
+            systemInstruction: ACOUSTIC_SYSTEM_KNOWLEDGE,
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: {
@@ -310,13 +353,62 @@ async function startServer() {
         rhythm,
         melodic,
         atmosphere,
-        reasoning: typeof data.reasoning === 'string' ? data.reasoning.trim() : 'Equine wellness arrangement',
+        reasoning: typeof data.reasoning === 'string' ? data.reasoning.trim() : 'Acoustic arrangement',
       });
     } catch (err: unknown) {
       const { status, message } = extractErrorDetails(err, 'Arrangement curation failed.');
       console.error('[/api/curate/arrangement]', status, message);
       res.status(status).json({ error: message });
     }
+  });
+
+  // ---- Tier-3 study session persistence (append-only JSONL per session) ----
+  // DATA: STUDY_LOG_DIR env or ./data/study-logs (gitignored). No auth yet (Tier 4).
+  const STUDY_DIR = process.env.STUDY_LOG_DIR || path.join(__dirname, 'data', 'study-logs');
+  try { mkdirSync(STUDY_DIR, { recursive: true }); } catch { /* read-only fs: export endpoints still fail gracefully */ }
+  const studyFile = (id: string) => path.join(STUDY_DIR, `${id}.jsonl`);
+
+  app.post('/api/study/sessions', (req, res) => {
+    const header = (req.body ?? {}).header;
+    const id = sanitizeSessionId(header?.sessionId);
+    if (!id || !header) { res.status(400).json({ error: 'Invalid session header/sessionId.' }); return; }
+    try {
+      appendFileSync(studyFile(id), JSON.stringify({ kind: 'session-header', receivedAtIso: new Date().toISOString(), header }) + '\n', 'utf8');
+      res.json({ ok: true, sessionId: id });
+    } catch (err) {
+      res.status(500).json({ error: `Study log write failed: ${err instanceof Error ? err.message : 'unknown'}` });
+    }
+  });
+
+  app.post('/api/study/sessions/:id/events', (req, res) => {
+    const id = sanitizeSessionId(req.params.id);
+    const events = (req.body ?? {}).events;
+    if (!id || !Array.isArray(events)) { res.status(400).json({ error: 'Invalid session id or events.' }); return; }
+    try {
+      const lines = events.map((e) => JSON.stringify({ kind: 'event', receivedAtIso: new Date().toISOString(), event: e })).join('\n') + (events.length ? '\n' : '');
+      if (lines) appendFileSync(studyFile(id), lines, 'utf8');
+      res.json({ ok: true, appended: events.length });
+    } catch (err) {
+      res.status(500).json({ error: `Study log write failed: ${err instanceof Error ? err.message : 'unknown'}` });
+    }
+  });
+
+  app.get('/api/study/sessions/:id/export', (req, res) => {
+    const id = sanitizeSessionId(req.params.id);
+    if (!id) { res.status(400).json({ error: 'Invalid session id.' }); return; }
+    const file = studyFile(id);
+    if (!existsSync(file)) { res.status(404).json({ error: 'Session log not found.' }); return; }
+    const records = readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const header = records.find((r) => r.kind === 'session-header')?.header ?? null;
+    const events = records.filter((r) => r.kind === 'event').map((r) => r.event);
+    if (req.query.format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename="study-${id}.csv"`);
+      res.send(eventsToCsv(events));
+      return;
+    }
+    res.setHeader('Content-Disposition', `attachment; filename="study-${id}.json"`);
+    res.json({ header, events, exportedAtIso: new Date().toISOString() });
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -339,6 +431,11 @@ async function startServer() {
 
   server.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url || '/', 'http://localhost');
+    if (STUDY_TOKEN && reqUrl.searchParams.get('token') !== STUDY_TOKEN) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (reqUrl.pathname === '/ws/live-music') {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
@@ -405,15 +502,15 @@ async function startServer() {
             const rawCfg = msg.musicGenerationConfig;
             if (rawCfg && typeof rawCfg === 'object') {
               const cfg: LiveMusicGenerationConfig = {};
-              const bpm = clampNumber(rawCfg.bpm, 60, 200);
+              const bpm = clampNumber(rawCfg.bpm, AUDIO_PARAMS.bpm.apiMin, AUDIO_PARAMS.bpm.apiMax);
               if (bpm !== undefined) cfg.bpm = Math.round(bpm);
-              const guidance = clampNumber(rawCfg.guidance, 0, 6);
+              const guidance = clampNumber(rawCfg.guidance, AUDIO_PARAMS.guidance.helperMin, AUDIO_PARAMS.guidance.helperMax);
               if (guidance !== undefined) cfg.guidance = guidance;
-              const density = clampNumber(rawCfg.density, 0, 1);
+              const density = clampNumber(rawCfg.density, AUDIO_PARAMS.density.helperMin, AUDIO_PARAMS.density.helperMax);
               if (density !== undefined) cfg.density = density;
-              const brightness = clampNumber(rawCfg.brightness, 0, 1);
+              const brightness = clampNumber(rawCfg.brightness, AUDIO_PARAMS.brightness.helperMin, AUDIO_PARAMS.brightness.helperMax);
               if (brightness !== undefined) cfg.brightness = brightness;
-              const temperature = clampNumber(rawCfg.temperature, 0, 3);
+              const temperature = clampNumber(rawCfg.temperature, AUDIO_PARAMS.temperature.helperMin, AUDIO_PARAMS.temperature.helperMax);
               if (temperature !== undefined) cfg.temperature = temperature;
               if (typeof rawCfg.scale === 'string' && Object.values(Scale).includes(rawCfg.scale as Scale)) {
                 cfg.scale = rawCfg.scale as Scale;
@@ -422,7 +519,14 @@ async function startServer() {
                 typeof rawCfg.musicGenerationMode === 'string' &&
                 Object.values(MusicGenerationMode).includes(rawCfg.musicGenerationMode as MusicGenerationMode)
               ) {
-                cfg.musicGenerationMode = rawCfg.musicGenerationMode as MusicGenerationMode;
+                // Tier-1 guard integrity (server boundary): vocalization generation is
+                // disabled unless explicitly opted in via ALLOW_VOCALIZATION=1.
+                // (Percussion mute remains an explicit Studio toggle, honestly labelled.)
+                const requested = rawCfg.musicGenerationMode as MusicGenerationMode;
+                cfg.musicGenerationMode =
+                  requested === MusicGenerationMode.VOCALIZATION && process.env.ALLOW_VOCALIZATION !== '1'
+                    ? MusicGenerationMode.QUALITY
+                    : requested;
               }
               if (typeof rawCfg.muteBass === 'boolean') cfg.muteBass = rawCfg.muteBass;
               if (typeof rawCfg.muteDrums === 'boolean') cfg.muteDrums = rawCfg.muteDrums;

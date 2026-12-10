@@ -1,5 +1,5 @@
 {
-  "name": "0.2-->abyssal_motion",
+  "name": "abyssal-motion",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -8,7 +8,10 @@
     "build": "vite build",
     "start": "node server.ts",
     "preview": "vite preview",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "verify:rig": "node --experimental-strip-types scripts/verification-rig/run.mjs",
+    "test": "node --experimental-strip-types scripts/verification-rig/run.mjs",
+    "ci": "npm run lint && npm run test && npm run build"
   },
   "dependencies": {
     "@google/genai": "^1.0.0",
