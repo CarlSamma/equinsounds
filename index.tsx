@@ -16,7 +16,7 @@ import { StudySessionLogger, summarizeSlmText } from './utils/StudyLog';
 import type { CalibrationRecord } from './utils/Safety';
 
 const model = 'lyria-realtime-exp';
-let reasoningModel = 'google/gemini-2.5-flash';
+let reasoningModel = 'google/gemini-3.8-flash';
 
 let activeCrossfadeTimer: ReturnType<typeof setInterval> | null = null;
 

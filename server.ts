@@ -41,7 +41,7 @@ loadEnvFileIfPresent(path.join(__dirname, '.env.local'));
 loadEnvFileIfPresent(path.join(__dirname, '.env'));
 
 const PORT = Number(process.env.PORT) || 3000;
-const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.5-flash';
+const DEFAULT_OPENROUTER_MODEL = 'google/gemini-3.8-flash';
 const REASONING_MODEL = process.env.OPENROUTER_MODEL?.trim() || DEFAULT_OPENROUTER_MODEL;
 const OPENROUTER_BASE_URL = (process.env.OPENROUTER_BASE_URL?.trim() || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
 const LIVE_MUSIC_MODEL = 'lyria-realtime-exp';

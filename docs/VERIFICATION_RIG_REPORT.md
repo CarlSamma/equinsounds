@@ -1,9 +1,12 @@
 # Verification Rig Report (bench)
 
-Generated: 2026-12-10T22:27:15.014Z by `npm run verify:rig` (`scripts/verification-rig/run.mjs`).
+Generated: 2026-12-11T10:25:18.163Z by `npm run verify:rig` (`scripts/verification-rig/run.mjs`).
 **Scope: bench/code only — no animals, no audio hardware, no SPL-at-ear claim.** Full JSON: `scripts/verification-rig/out/results.json` (gitignored WAVs/JSON; regenerate anytime).
 
-**Verdict: PASS (bench model + Safety/Frozen/StudyLog/throttle + analysis/chroma + Tier0 audit + Tier1-4 static facts)**
+**Verdict: FAIL — see failures**
+
+Failures:
+- Tier0: no assertive banned claim strings in shipped source readme_easy.md:10 "equine calm"; readme_easy.md:150 "myofascial"; readme_easy.md:241 "parasympathetic rest"; readme_easy.md:241 "equine-safe"
 
 ## DSP model (transcribed from `utils/LiveMusicHelper.ts`, derived not measured)
 
@@ -61,8 +64,11 @@ Band shares (% energy): `<70 Hz (sub/rumble)` | `70-300 Hz (low body)` | `300-34
 
 ## Tier 0 claim audit
 
-Assertive banned-phrase hits in shipped source (docs/scripts/legacy excluded; explicit disclaimer negations allowed): **0**.
-None. Disclaimer-negated mentions: 0
+Assertive banned-phrase hits in shipped source (docs/scripts/legacy excluded; explicit disclaimer negations allowed): **4**.
+- readme_easy.md:10 — "equine calm": Il progetto si chiamava **“Equine Calm”**: un programma che genera musica con
+- readme_easy.md:150 — "myofascial": “locked”, “bodywork/myofascial”.
+- readme_easy.md:241 — "parasympathetic rest": 7. Che **non restino frasi vietate** (“parasympathetic rest”, “equine-safe”…) nel codice vero.
+- readme_easy.md:241 — "equine-safe": 7. Che **non restino frasi vietate** (“parasympathetic rest”, “equine-safe”…) nel codice vero.
 
 ## Tier-1 limiter behaviour (actual utils/Safety.ts, tested above)
 
