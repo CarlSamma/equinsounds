@@ -3,7 +3,7 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI, MusicGenerationMode, Scale, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, MusicGenerationMode, Scale } from '@google/genai';
 import type { LiveMusicGenerationConfig, LiveMusicServerMessage, LiveMusicSession } from '@google/genai';
 import { AUDIO_PARAMS } from './utils/Safety.ts';
 import { mkdirSync, appendFileSync, readFileSync, existsSync } from 'fs';
@@ -12,37 +12,68 @@ import { sanitizeSessionId, eventsToCsv } from './utils/StudyLog.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function loadEnvFileIfPresent(filePath: string) {
+  if (!existsSync(filePath)) return;
+  try {
+    const content = readFileSync(filePath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      if (!key || process.env[key] !== undefined) continue;
+      let val = line.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1);
+      }
+      process.env[key] = val;
+    }
+  } catch {
+    // ignore unreadable local env files
+  }
+}
+
+loadEnvFileIfPresent(path.join(__dirname, '.env.local'));
+loadEnvFileIfPresent(path.join(__dirname, '.env'));
+
 const PORT = Number(process.env.PORT) || 3000;
-const REASONING_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.5-flash';
+const REASONING_MODEL = process.env.OPENROUTER_MODEL?.trim() || DEFAULT_OPENROUTER_MODEL;
+const OPENROUTER_BASE_URL = (process.env.OPENROUTER_BASE_URL?.trim() || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
 const LIVE_MUSIC_MODEL = 'lyria-realtime-exp';
 
-function getApiKey(): string | undefined {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key || key === 'PLACEHOLDER_API_KEY') return undefined;
+function getOpenRouterApiKey(): string | undefined {
+  const key = process.env.OPENROUTER_API_KEY?.trim();
+  if (!key || key === 'PLACEHOLDER_API_KEY' || key === 'your_key_here') return undefined;
   return key;
 }
 
-function createClients() {
-  const apiKey = getApiKey();
-  if (!apiKey) return { ai: null, liveAi: null };
-
-  const httpOptions = {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  };
-
-  const ai = new GoogleGenAI({ apiKey, httpOptions });
-  const liveAi = new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions,
-  });
-
-  return { ai, liveAi };
+function getGeminiApiKey(): string | undefined {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key === 'PLACEHOLDER_API_KEY' || key === 'your_key_here') return undefined;
+  return key;
 }
 
-const { ai, liveAi } = createClients();
+function createLiveMusicClient() {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) return null;
+
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+const liveAi = createLiveMusicClient();
 
 const STYLE_INSTRUCTIONS: Record<string, string> = {
   'Timber Sanctuary':
@@ -114,18 +145,21 @@ function extractErrorDetails(err: unknown, fallbackMessage: string): { status: n
     }
   }
 
-  if (status === 429 && /quota exceeded|free_tier/i.test(message)) {
-    message =
-      'Daily free-tier Gemini API quota exceeded. Select a billing-enabled API key in Settings > Secrets or retry later.';
-  } else if ((status === 400 || status === 403) && /api[_ ]key|permission_denied/i.test(message)) {
-    message = 'Gemini API key is invalid or lacks permission. Check your key in Settings > Secrets.';
+  if (status === 429 && /quota exceeded|free_tier|limit/i.test(message) && /day|daily|credit|insufficient/i.test(message)) {
+    message = 'OpenRouter quota or credit limit reached. Check your OpenRouter credits or model selection.';
+  } else if (status === 402 || /insufficient credits|more credits/i.test(message)) {
+    status = 402;
+    message = 'OpenRouter account has insufficient credits. Top up your OpenRouter balance or pick a free/lower-cost OPENROUTER_MODEL.';
+  } else if (status === 401 || ((status === 400 || status === 403) && /api[_ ]key|unauthorized|invalid.*key|user not found|permission_denied/i.test(message))) {
+    status = status === 400 ? 401 : status;
+    message = 'OpenRouter API key is invalid or lacks permission. Check OPENROUTER_API_KEY in .env.';
   }
 
   return { status, message };
 }
 
 function isDailyQuotaError(message: string): boolean {
-  return /quota exceeded|free_tier|generate_content_free_tier|please retry in \d+[hm]/i.test(message);
+  return /insufficient credits|more credits|quota exceeded|generate_content_free_tier|please retry in \d+[hm]/i.test(message);
 }
 
 function isRetryableError(err: unknown): boolean {
@@ -140,7 +174,7 @@ function isRetryableError(err: unknown): boolean {
   if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
     return true;
   }
-  return /UNAVAILABLE|high demand|overloaded|timed out|ECONNRESET|ETIMEDOUT|fetch failed/i.test(message);
+  return /UNAVAILABLE|high demand|overloaded|timed out|AbortError|TimeoutError|ECONNRESET|ETIMEDOUT|fetch failed/i.test(message);
 }
 
 async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 4, baseDelayMs = 600): Promise<T> {
@@ -170,7 +204,102 @@ function parseJsonResponse<T>(rawText: string | undefined): T {
   if (!cleaned) {
     throw new Error('Model returned an empty response.');
   }
-  return JSON.parse(cleaned) as T;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1)) as T;
+    }
+    throw new Error('Model returned invalid JSON.');
+  }
+}
+
+function extractChatContentText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+          return (part as { text: string }).text;
+        }
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
+async function requestOpenRouterJson<T>(opts: {
+  apiKey: string;
+  schemaName: string;
+  schema: Record<string, unknown>;
+  userPrompt: string;
+}): Promise<T> {
+  const sendRequest = async (useSchema: boolean) => {
+    const body: Record<string, unknown> = {
+      model: REASONING_MODEL,
+      messages: [
+        { role: 'system', content: `${ACOUSTIC_SYSTEM_KNOWLEDGE}\nRespond ONLY with valid JSON.` },
+        { role: 'user', content: opts.userPrompt },
+      ],
+      temperature: 0.7,
+    };
+    if (useSchema) {
+      body.response_format = {
+        type: 'json_schema',
+        json_schema: {
+          name: opts.schemaName,
+          strict: true,
+          schema: opts.schema,
+        },
+      };
+    }
+
+    const res = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${opts.apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': process.env.OPENROUTER_SITE_URL?.trim() || `http://localhost:${PORT}`,
+        'X-OpenRouter-Title': process.env.OPENROUTER_APP_NAME?.trim() || 'Abyssal Motion',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
+    });
+
+    const rawBody = await res.text();
+    if (!res.ok) {
+      const err = new Error(rawBody || `OpenRouter request failed with status ${res.status}`) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
+
+    const payload = JSON.parse(rawBody) as {
+      choices?: Array<{ message?: { content?: unknown } }>;
+      error?: { code?: number; message?: string };
+    };
+    if (payload.error) {
+      const err = new Error(payload.error.message || 'OpenRouter API error') as Error & { status?: number };
+      if (typeof payload.error.code === 'number') err.status = payload.error.code;
+      throw err;
+    }
+
+    const text = extractChatContentText(payload.choices?.[0]?.message?.content);
+    return parseJsonResponse<T>(text);
+  };
+
+  try {
+    return await sendRequest(true);
+  } catch (err: unknown) {
+    const { status, message } = extractErrorDetails(err, '');
+    if ((status === 400 || status === 422) && /response_format|json_schema|structured/i.test(message)) {
+      return await sendRequest(false);
+    }
+    throw err;
+  }
 }
 
 async function startServer() {
@@ -210,6 +339,9 @@ async function startServer() {
       ok: true,
       timeIso: new Date().toISOString(),
       models: { live: LIVE_MUSIC_MODEL, reasoning: REASONING_MODEL },
+      reasoningProvider: 'openrouter',
+      openrouterConfigured: !!getOpenRouterApiKey(),
+      liveMusicConfigured: !!getGeminiApiKey(),
       vocalizationAllowed: process.env.ALLOW_VOCALIZATION === '1',
       studyAuthEnabled: !!STUDY_TOKEN,
     });
@@ -218,8 +350,9 @@ async function startServer() {
   app.use('/api/study', requireToken, rateLimit(600, 'study'));
 
   app.post('/api/curate/prompts', async (req, res) => {
-    if (!ai) {
-      res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    const openrouterKey = getOpenRouterApiKey();
+    if (!openrouterKey) {
+      res.status(503).json({ error: 'OPENROUTER_API_KEY is not configured on the server.' });
       return;
     }
 
@@ -233,30 +366,26 @@ async function startServer() {
     const count = Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 6 ? rawCount : 3;
 
     try {
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: REASONING_MODEL,
-          contents: `Generate ${count} deeply calming, instrumental-only acoustic Lyria prompt tag(s) for category: "${category}".
+      const data = await withRetry(() =>
+        requestOpenRouterJson<{ tags?: unknown; musicalReasoning?: unknown }>({
+          apiKey: openrouterKey,
+          schemaName: 'acoustic_prompt_curation',
+          schema: {
+            type: 'object',
+            properties: {
+              tags: { type: 'array', items: { type: 'string' } },
+              musicalReasoning: { type: 'string' },
+            },
+            required: ['tags', 'musicalReasoning'],
+            additionalProperties: false,
+          },
+          userPrompt: `Generate ${count} deeply calming, instrumental-only acoustic Lyria prompt tag(s) for category: "${category}".
             CONTEXT: Genre "${genre}", Mood "${mood}", Key "${key} ${scale}", Tempo setpoint 56 BPM (API sent >=60 with half-time prompting).
             REQUIREMENTS: Avoid percussion, drums, vocals, sharp transients, and heavy sub-bass (prompt intentions, not guarantees). Each tag should be 5-12 words describing warm acoustic instruments (nylon harp, cello, viola, felt piano) and gentle room resonance.
             Return JSON with "tags" array (${count} strings) and "musicalReasoning" string.`,
-          config: {
-            systemInstruction: ACOUSTIC_SYSTEM_KNOWLEDGE,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                musicalReasoning: { type: Type.STRING },
-              },
-              required: ['tags', 'musicalReasoning'],
-            },
-          },
         }),
       );
 
-      const data = parseJsonResponse<{ tags?: unknown; musicalReasoning?: unknown }>(response.text);
       const validTags = Array.isArray(data.tags)
         ? data.tags
             .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
@@ -280,8 +409,9 @@ async function startServer() {
   });
 
   app.post('/api/curate/arrangement', async (req, res) => {
-    if (!ai) {
-      res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    const openrouterKey = getOpenRouterApiKey();
+    if (!openrouterKey) {
+      res.status(503).json({ error: 'OPENROUTER_API_KEY is not configured on the server.' });
       return;
     }
 
@@ -295,10 +425,27 @@ async function startServer() {
     const instruction = STYLE_INSTRUCTIONS[style] || STYLE_INSTRUCTIONS['Timber Sanctuary'];
 
     try {
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: REASONING_MODEL,
-          contents: `Generate a cohesive 6-slot instrumental-only acoustic arrangement for a generative performance studio.
+      const data = await withRetry(() =>
+        requestOpenRouterJson<{
+          rhythm?: unknown;
+          melodic?: unknown;
+          atmosphere?: unknown;
+          reasoning?: unknown;
+        }>({
+          apiKey: openrouterKey,
+          schemaName: 'acoustic_arrangement_curation',
+          schema: {
+            type: 'object',
+            properties: {
+              rhythm: { type: 'array', items: { type: 'string' } },
+              melodic: { type: 'array', items: { type: 'string' } },
+              atmosphere: { type: 'string' },
+              reasoning: { type: 'string' },
+            },
+            required: ['rhythm', 'melodic', 'atmosphere', 'reasoning'],
+            additionalProperties: false,
+          },
+          userPrompt: `Generate a cohesive 6-slot instrumental-only acoustic arrangement for a generative performance studio.
             CONTEXT: Genre "${genre}", Mood "${mood}", Key "${key} ${scale}", Tempo ${bpm} BPM.
             SCENE PRESET: ${style}. (${instruction})
             AVOID (prompt intentions, not guarantees): percussion, drums, cymbals, vocals, sudden swells, sharp high-frequency transients, heavy sub-bass rumble.
@@ -312,30 +459,8 @@ async function startServer() {
             6. Breath Bed (Predictable unhurried harmonic grounding, completely even dynamics)
             
             Return JSON with "rhythm" (3 strings for slots 1-3), "melodic" (2 strings for slots 4-5), "atmosphere" (1 string for slot 6), and "reasoning".`,
-          config: {
-            systemInstruction: ACOUSTIC_SYSTEM_KNOWLEDGE,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                rhythm: { type: Type.ARRAY, items: { type: Type.STRING } },
-                melodic: { type: Type.ARRAY, items: { type: Type.STRING } },
-                atmosphere: { type: Type.STRING },
-                reasoning: { type: Type.STRING },
-              },
-              required: ['rhythm', 'melodic', 'atmosphere', 'reasoning'],
-            },
-          },
         }),
       );
-
-      const data = parseJsonResponse<{
-        rhythm?: unknown;
-        melodic?: unknown;
-        atmosphere?: unknown;
-        reasoning?: unknown;
-      }>(response.text);
 
       const rhythm = Array.isArray(data.rhythm)
         ? data.rhythm.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim())
@@ -450,7 +575,8 @@ async function startServer() {
       clientWs.send(
         JSON.stringify({
           type: 'error',
-          message: 'GEMINI_API_KEY is not configured on the server.',
+          message:
+            'GEMINI_API_KEY is not configured on the server (required for live Lyria RealTime audio synthesis; OpenRouter handles prompt curation).',
         }),
       );
       clientWs.close();

@@ -11,6 +11,9 @@ node_modules
 dist
 data/
 dist-ssr
+.env
+.env.*
+!.env.example
 *.local
 
 # Editor directories and files

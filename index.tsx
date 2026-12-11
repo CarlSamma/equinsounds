@@ -16,11 +16,19 @@ import { StudySessionLogger, summarizeSlmText } from './utils/StudyLog';
 import type { CalibrationRecord } from './utils/Safety';
 
 const model = 'lyria-realtime-exp';
-const reasoningModel = 'gemini-4-hydrogen';
+let reasoningModel = 'google/gemini-2.5-flash';
 
 let activeCrossfadeTimer: ReturnType<typeof setInterval> | null = null;
 
 function main() {
+  void fetch('/api/health')
+    .then((r) => (r.ok ? r.json() : null))
+    .then((info) => {
+      if (info?.models?.reasoning && typeof info.models.reasoning === 'string') {
+        reasoningModel = info.models.reasoning;
+      }
+    })
+    .catch(() => { /* ignore offline health check */ });
   const initialPrompts = buildInitialPrompts();
   const pdjMidi = new PromptDjMidi() as any;
   pdjMidi.prompts = initialPrompts;

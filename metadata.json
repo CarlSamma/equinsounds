@@ -1,6 +1,6 @@
 {
   "name": "Abyssal Motion — Generative Acoustic Studio",
-  "description": "Real-time generative instrumental studio powered by lyria-realtime-exp, Gemini prompt curation, Web Audio DSP conditioning, and Web MIDI control. Live generation is variable and non-reproducible; it is a performance instrument, not a measured dose. Tempo setpoint defaults to 56 BPM (the generation API receives >=60 BPM with half-time prompting; delivered tempo is unmeasured). Pentatonic organisation is prompted; the scale enum sent is C major/A minor. Effects on horses have not been evaluated. Not a veterinary treatment: if used near horses, monitor continuously, keep level modest and calibrated, keep the speaker out of reach, let the horse move away, and stop if stress signs are observed.",
+  "description": "Real-time generative instrumental studio powered by lyria-realtime-exp, OpenRouter prompt curation, Web Audio DSP conditioning, and Web MIDI control. Live generation is variable and non-reproducible; it is a performance instrument, not a measured dose. Tempo setpoint defaults to 56 BPM (the generation API receives >=60 BPM with half-time prompting; delivered tempo is unmeasured). Pentatonic organisation is prompted; the scale enum sent is C major/A minor. Effects on horses have not been evaluated. Not a veterinary treatment: if used near horses, monitor continuously, keep level modest and calibrated, keep the speaker out of reach, let the horse move away, and stop if stress signs are observed.",
   "requestFramePermissions": [],
   "prompt": "",
   "majorCapabilities": [

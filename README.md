@@ -1,6 +1,6 @@
 # Abyssal Motion — Generative Acoustic & MIDI Studio
 
-**Abyssal Motion** is a real-time generative instrumental studio (performance instrument), powered by `lyria-realtime-exp` for continuous 48 kHz audio synthesis, `gemini-4-hydrogen`-family prompt curation, Web Audio DSP conditioning, and Web MIDI hardware control. Six prompt stems, five creative presets, a human-operator breath pacer, and a pentatonic audition lattice run through a conditioning chain intended to reduce percussive, vocal-like, transient and sub-bass content. **Those intentions are prompt/DSP defaults, not guarantees:** live generation is stochastic and non-reproducible, guards are toggleable in Studio mode, a Tier-1 lookahead ceiling bounds *digital* peaks (−1 dBFS) but there is still no calibrated SPL-at-ear ceiling (see `docs/MODIFICATION_PLAN_Studio_Frozen.md`, WP2).
+**Abyssal Motion** is a real-time generative instrumental studio (performance instrument), powered by `lyria-realtime-exp` for continuous 48 kHz audio synthesis, OpenRouter prompt curation (default `google/gemini-2.5-flash`, configurable via `OPENROUTER_MODEL`), Web Audio DSP conditioning, and Web MIDI hardware control. Six prompt stems, five creative presets, a human-operator breath pacer, and a pentatonic audition lattice run through a conditioning chain intended to reduce percussive, vocal-like, transient and sub-bass content. **Those intentions are prompt/DSP defaults, not guarantees:** live generation is stochastic and non-reproducible, guards are toggleable in Studio mode, a Tier-1 lookahead ceiling bounds *digital* peaks (−1 dBFS) but there is still no calibrated SPL-at-ear ceiling (see `docs/MODIFICATION_PLAN_Studio_Frozen.md`, WP2).
 
 > **Horses — read first.** Effects of this software on horses have **not been evaluated**. It is **not a veterinary treatment** and makes no parasympathetic, therapeutic, bodywork, or welfare-outcome claims. If you play it near horses: monitor continuously, keep the level modest, keep the speaker out of reach, let the horse move away from the sound field, and stop playback if you observe stress signs (escalating vigilance, pawing, tail-swishing, ear-pinning/flicking, escape attempts). Scientific appraisal: `docs/PHD_REPORT_Equine_Audio_Studio.md`. Any future trial must use the frozen-audio path (pre-rendered, hashed, SPL-calibrated), never live generation — see modification plan, Tier 2.
 
@@ -89,9 +89,9 @@ Tier-1 safety chain (see PhD report §7 and modification plan): each decoded chu
 
 - **Frontend (`/index.tsx`, `/components/*`, `/utils/*`)**: Lit Web Components bundled by Vite, Web Audio API DSP graph, Web MIDI dispatcher, and live telemetry sidebar (`Logs`, in-memory only).
 - **Server (`/server.ts`)**: Express + `ws` server on port `3000`:
-  - `POST /api/curate/prompts` & `POST /api/curate/arrangement` — server-side `@google/genai` calls with strict JSON schemas, transient retry/backoff, and fast-fail handling on daily quota limits.
-  - `WS /ws/live-music` — bidirectional WebSocket bridge connecting the browser to `lyria-realtime-exp` (`v1beta`) while keeping `GEMINI_API_KEY` strictly on the server.
-  - `GET /api/health` — model pinning (`lyria-realtime-exp` / reasoning model), vocalization gate + auth status. Optional hardening (Tier 4): set `STUDY_TOKEN` to require `x-study-token` (or `?token=` on the WS upgrade; browser reads `localStorage abyssal_study_token_v1`) on `/api/curate/*`, `/api/study/*` and WS, with per-IP rate limits (curate 30/min, study 600/min). Unset = unauthenticated local dev (startup warning printed).
+  - `POST /api/curate/prompts` & `POST /api/curate/arrangement` — server-side OpenRouter (`/chat/completions`) calls using `OPENROUTER_API_KEY` (and optional `OPENROUTER_MODEL`, default `google/gemini-2.5-flash`) with JSON schema structured outputs (and automatic fallback for models without `json_schema`), transient retry/backoff, and fast-fail handling on credit/quota errors.
+  - `WS /ws/live-music` — bidirectional WebSocket bridge connecting the browser to `lyria-realtime-exp` (`v1beta`) while keeping `GEMINI_API_KEY` strictly on the server (required only for live Lyria audio streaming; OpenRouter does not host `lyria-realtime-exp`).
+  - `GET /api/health` — model pinning (`lyria-realtime-exp` / OpenRouter reasoning model), provider/key configuration status, vocalization gate + auth status. Optional hardening (Tier 4): set `STUDY_TOKEN` to require `x-study-token` (or `?token=` on the WS upgrade; browser reads `localStorage abyssal_study_token_v1`) on `/api/curate/*`, `/api/study/*` and WS, with per-IP rate limits (curate 30/min, study 600/min). Unset = unauthenticated local dev (startup warning printed).
 
 ---
 
@@ -105,7 +105,7 @@ Tier-1 safety chain (see PhD report §7 and modification plan): each decoded chu
 
 ## Setup & Scripts
 
-1. Configure `GEMINI_API_KEY` in your environment (see `.env.example`).
+1. Configure `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, plus `GEMINI_API_KEY` if you want live `lyria-realtime-exp` audio synthesis) in `.env` or your environment (see `.env.example`).
 2. Install dependencies and run:
 
 ```bash
